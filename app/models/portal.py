@@ -99,6 +99,11 @@ class PortalJob(Base):
     salary_range = Column(String, nullable=True)
     description = Column(Text, nullable=True)
     contact_phone = Column(String, nullable=True)
+    qualification = Column(String, nullable=True)
+    openings = Column(Integer, nullable=True, default=1)
+    posted_date = Column(String, nullable=True)  # YYYY-MM-DD chosen on the posting form
+    candidate_preference = Column(String, nullable=True)  # e.g. "Any", "Male", "Female", "Freshers"
+    experience = Column(String, nullable=True)
     status = Column(String, default="Active")
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -149,6 +154,18 @@ class SubscriberSuccessStory(Base):
     story = Column(Text, nullable=False)
     rating = Column(Integer, default=5)
     date = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class SubscriberGalleryItem(Base):
+    """Photos / videos a subscriber adds to their business gallery (visible to other members)."""
+    __tablename__ = "subscriber_gallery"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    subscriber_id = Column(Integer, nullable=False, index=True)
+    url = Column(Text, nullable=False)
+    media_type = Column(String, default="image")  # "image" or "video"
+    caption = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 

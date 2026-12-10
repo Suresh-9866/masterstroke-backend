@@ -8,7 +8,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from pydantic import BaseModel
-from sqlalchemy import select, and_, or_, func, desc
+from sqlalchemy import select, and_, or_, func, desc, false
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import get_async_session
@@ -27,6 +27,7 @@ from ..models.portal import (
     SubscriberProduct,
     SubscriberSuccessStory,
     SubscriberUpdateRequest,
+    SubscriberGalleryItem,
 )
 
 router = APIRouter(prefix="/portal", tags=["portal"])
@@ -121,6 +122,11 @@ class SuccessStoryCreate(BaseModel):
     rating: Optional[int] = 5
     date: Optional[str] = None
 
+class GalleryItemCreate(BaseModel):
+    url: str
+    media_type: Optional[str] = "image"
+    caption: Optional[str] = None
+
 class UpdateRequestCreate(BaseModel):
     proposed_changes: dict
 
@@ -133,6 +139,19 @@ class JobCreate(BaseModel):
     salary_range: Optional[str] = None
     description: Optional[str] = None
     contact_phone: Optional[str] = None
+    qualification: Optional[str] = None
+    openings: Optional[int] = None
+    posted_date: Optional[str] = None
+    candidate_preference: Optional[str] = None
+    experience: Optional[str] = None
+
+class JobStatusUpdate(BaseModel):
+    subscriber_id: int
+    status: str  # "Active" or "Closed"
+
+class JobApplicationStatusUpdate(BaseModel):
+    subscriber_id: int
+    status: str  # "Applied", "Shortlisted", "Selected", "Rejected"
 
 class JobApplyCreate(BaseModel):
     beneficiary_id: int
@@ -142,6 +161,24 @@ class JobApplyCreate(BaseModel):
 # ============================================================================
 # 1. AUTHENTICATION & OTP
 # ============================================================================
+
+
+def _inducted_by_filter(model, sub: Subscriber, match_business_name: bool = False):
+    """Rows of `model` (Subscriber or Beneficiary) inducted by `sub`.
+
+    Each match is applied only when `sub` has that value, so a missing phone or
+    name doesn't turn into an IS NULL check that matches unrelated members.
+    """
+    conds = []
+    if match_business_name and (sub.business_name or "").strip():
+        conds.append(model.subscriber_name == sub.business_name)
+    if (sub.owner_name or "").strip():
+        conds.append(model.referrer_name == sub.owner_name)
+    phones = {p.strip() for p in (sub.phone, sub.whatsapp_number) if p and p.strip()}
+    if phones:
+        conds.append(model.referrer_phone.in_(phones))
+    return or_(*conds) if conds else false()
+
 
 @router.post("/auth/request-otp")
 async def request_otp(data: OtpRequest, db: AsyncSession = Depends(get_async_session)):
@@ -477,101 +514,66 @@ async def get_dashboard_summary(
         if not sub:
             raise HTTPException(status_code=404, detail="Subscriber not found")
 
-        # 2. Calculate Transactions
-        rec_stmt = select(func.sum(PortalTransaction.amount)).where(
-            and_(
+        # 2-5. All totals in ONE database round trip. These used to be eight
+        # separate queries run one after another; against the hosted database
+        # every round trip adds latency, which made the dashboard slow to load.
+        totals_stmt = select(
+            select(func.coalesce(func.sum(PortalTransaction.amount), 0.0)).where(
                 PortalTransaction.user_type == "subscriber",
                 PortalTransaction.user_id == user_id,
-                PortalTransaction.transaction_type == "RECEIVED"
-            )
-        )
-        rec_res = await db.execute(rec_stmt)
-        rec_sum = rec_res.scalar() or 0.0
-
-        given_stmt = select(func.sum(PortalTransaction.amount)).where(
-            and_(
+                PortalTransaction.transaction_type == "RECEIVED",
+            ).scalar_subquery().label("rec_sum"),
+            select(func.coalesce(func.sum(PortalTransaction.amount), 0.0)).where(
                 PortalTransaction.user_type == "subscriber",
                 PortalTransaction.user_id == user_id,
-                PortalTransaction.transaction_type == "GIVEN"
-            )
+                PortalTransaction.transaction_type == "GIVEN",
+            ).scalar_subquery().label("given_sum"),
+            select(func.count(Subscriber.id)).where(
+                Subscriber.is_deleted == False,
+                Subscriber.id != sub.id,
+                _inducted_by_filter(Subscriber, sub),
+            ).scalar_subquery().label("sub_inductions"),
+            select(func.count(Beneficiary.id)).where(
+                Beneficiary.is_deleted == False,
+                _inducted_by_filter(Beneficiary, sub, match_business_name=True),
+            ).scalar_subquery().label("ben_inductions"),
+            select(func.coalesce(func.sum(RewardRecord.eligible_reward), 0.0)).where(
+                RewardRecord.user_type == "subscriber",
+                RewardRecord.user_id == user_id,
+            ).scalar_subquery().label("rew_sum"),
+            select(func.coalesce(func.sum(RewardClaim.amount), 0.0)).where(
+                RewardClaim.user_type == "subscriber",
+                RewardClaim.user_id == user_id,
+                RewardClaim.status.in_(["Approved", "Disbursed", "Paid"]),
+            ).scalar_subquery().label("total_claimed"),
+            select(func.count(RewardClaim.id)).where(
+                RewardClaim.user_type == "subscriber",
+                RewardClaim.user_id == user_id,
+                RewardClaim.status == "Pending",
+            ).scalar_subquery().label("pending_claims"),
+            select(func.count(PortalNotification.id)).where(
+                PortalNotification.user_type == "subscriber",
+                PortalNotification.user_id == user_id,
+                PortalNotification.is_read == False,
+            ).scalar_subquery().label("unread_notifications"),
         )
-        given_res = await db.execute(given_stmt)
-        given_sum = given_res.scalar() or 0.0
+        totals = (await db.execute(totals_stmt)).one()
 
+        rec_sum = totals.rec_sum or 0.0
+        given_sum = totals.given_sum or 0.0
         business_received = rec_sum if rec_sum > 0 else (sub.total_business_taken or 0.0)
         business_given = given_sum if given_sum > 0 else (sub.total_business_given or 0.0)
 
-        # 3. Calculate Inductions
-        sub_ind_stmt = select(func.count(Subscriber.id)).where(
-            and_(
-                Subscriber.is_deleted == False,
-                or_(
-                    Subscriber.referrer_name == sub.owner_name,
-                    Subscriber.referrer_phone == sub.phone,
-                    Subscriber.referrer_phone == sub.whatsapp_number,
-                )
-            )
-        )
-        sub_ind_res = await db.execute(sub_ind_stmt)
-        sub_inductions = sub_ind_res.scalar() or 0
+        sub_inductions = totals.sub_inductions or 0
+        ben_inductions = totals.ben_inductions or 0
 
-        ben_ind_stmt = select(func.count(Beneficiary.id)).where(
-            and_(
-                Beneficiary.is_deleted == False,
-                or_(
-                    Beneficiary.subscriber_name == sub.business_name,
-                    Beneficiary.referrer_name == sub.owner_name,
-                    Beneficiary.referrer_phone == sub.phone,
-                    Beneficiary.referrer_phone == sub.whatsapp_number,
-                )
-            )
-        )
-        ben_ind_res = await db.execute(ben_ind_stmt)
-        ben_inductions = ben_ind_res.scalar() or 0
-
-        # 4. Calculate Rewards & Claims
-        rew_stmt = select(func.sum(RewardRecord.eligible_reward)).where(
-            and_(
-                RewardRecord.user_type == "subscriber",
-                RewardRecord.user_id == user_id
-            )
-        )
-        rew_res = await db.execute(rew_stmt)
-        rew_sum = rew_res.scalar() or 0.0
+        rew_sum = totals.rew_sum or 0.0
         total_eligible_rewards = rew_sum if rew_sum > 0 else float(sub.total_rewards_gained or 0)
-
-        claim_stmt = select(func.sum(RewardClaim.amount)).where(
-            and_(
-                RewardClaim.user_type == "subscriber",
-                RewardClaim.user_id == user_id,
-                RewardClaim.status.in_(["Approved", "Disbursed", "Paid"])
-            )
-        )
-        claim_res = await db.execute(claim_stmt)
-        total_claimed = claim_res.scalar() or 0.0
-
-        pending_claim_stmt = select(func.count(RewardClaim.id)).where(
-            and_(
-                RewardClaim.user_type == "subscriber",
-                RewardClaim.user_id == user_id,
-                RewardClaim.status == "Pending"
-            )
-        )
-        pending_claim_res = await db.execute(pending_claim_stmt)
-        pending_claims = pending_claim_res.scalar() or 0
-
+        total_claimed = totals.total_claimed or 0.0
+        pending_claims = totals.pending_claims or 0
         remaining_claimable = max(0.0, total_eligible_rewards - total_claimed)
 
-        # 5. Unread notifications
-        notif_stmt = select(func.count(PortalNotification.id)).where(
-            and_(
-                PortalNotification.user_type == "subscriber",
-                PortalNotification.user_id == user_id,
-                PortalNotification.is_read == False
-            )
-        )
-        notif_res = await db.execute(notif_stmt)
-        unread_notifications = notif_res.scalar() or 0
+        unread_notifications = totals.unread_notifications or 0
 
         return {
             "businessReceived": business_received,
@@ -756,6 +758,9 @@ async def get_profile_catalog(
     requests_res = await db.execute(
         select(SubscriberUpdateRequest).where(SubscriberUpdateRequest.subscriber_id == subscriber_id).order_by(desc(SubscriberUpdateRequest.id))
     )
+    gallery_res = await db.execute(
+        select(SubscriberGalleryItem).where(SubscriberGalleryItem.subscriber_id == subscriber_id).order_by(desc(SubscriberGalleryItem.id))
+    )
 
     return {
         "subscriber": sub,
@@ -763,7 +768,85 @@ async def get_profile_catalog(
         "products": products_res.scalars().all(),
         "successStories": stories_res.scalars().all(),
         "updateRequests": requests_res.scalars().all(),
+        "gallery": gallery_res.scalars().all(),
     }
+
+
+@router.get("/subscribers/{subscriber_id}/gallery")
+async def get_gallery(subscriber_id: int, db: AsyncSession = Depends(get_async_session)):
+    res = await db.execute(
+        select(SubscriberGalleryItem).where(SubscriberGalleryItem.subscriber_id == subscriber_id).order_by(desc(SubscriberGalleryItem.id))
+    )
+    return res.scalars().all()
+
+
+@router.post("/subscribers/{subscriber_id}/gallery", status_code=status.HTTP_201_CREATED)
+async def add_gallery_item(
+    subscriber_id: int,
+    data: GalleryItemCreate,
+    db: AsyncSession = Depends(get_async_session)
+):
+    sub = await db.get(Subscriber, subscriber_id)
+    if not sub:
+        raise HTTPException(status_code=404, detail="Subscriber not found")
+    url = (data.url or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="Media URL is required.")
+    media_type = (data.media_type or "image").lower()
+    item = SubscriberGalleryItem(
+        subscriber_id=subscriber_id,
+        url=url,
+        media_type="video" if media_type == "video" else "image",
+        caption=data.caption,
+    )
+    db.add(item)
+    await db.commit()
+    await db.refresh(item)
+    return item
+
+
+@router.delete("/subscribers/{subscriber_id}/gallery/{item_id}")
+async def delete_gallery_item(subscriber_id: int, item_id: int, db: AsyncSession = Depends(get_async_session)):
+    item = await db.get(SubscriberGalleryItem, item_id)
+    if not item or item.subscriber_id != subscriber_id:
+        raise HTTPException(status_code=404, detail="Gallery item not found")
+    await db.delete(item)
+    await db.commit()
+    return {"status": "deleted"}
+
+
+@router.get("/offers")
+async def list_network_offers(
+    exclude_subscriber_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_async_session)
+):
+    """All active member offers across WINGS, for the Deals & Offers section."""
+    query = (
+        select(SubscriberOffer, Subscriber)
+        .join(Subscriber, Subscriber.id == SubscriberOffer.subscriber_id)
+        .where(Subscriber.is_deleted == False)  # noqa: E712
+        .where(or_(SubscriberOffer.status == "Active", SubscriberOffer.status.is_(None)))
+        .order_by(desc(SubscriberOffer.id))
+    )
+    if exclude_subscriber_id is not None:
+        query = query.where(SubscriberOffer.subscriber_id != exclude_subscriber_id)
+    res = await db.execute(query)
+    return [
+        {
+            "id": offer.id,
+            "subscriber_id": offer.subscriber_id,
+            "title": offer.title,
+            "discount_tag": offer.discount_tag,
+            "description": offer.description,
+            "valid_until": offer.valid_until,
+            "business_name": sub.business_name,
+            "business_category": sub.business_category,
+            "phone": sub.phone,
+            "address": sub.address or sub.location,
+            "created_at": offer.created_at,
+        }
+        for offer, sub in res.all()
+    ]
 
 
 @router.post("/subscribers/{subscriber_id}/offers", status_code=status.HTTP_201_CREATED)
@@ -1027,11 +1110,7 @@ async def get_inductions(
                 and_(
                     Subscriber.is_deleted == False,
                     Subscriber.id != user_id,
-                    or_(
-                        Subscriber.referrer_name == sub.owner_name,
-                        Subscriber.referrer_phone == sub.phone,
-                        Subscriber.referrer_phone == sub.whatsapp_number,
-                    )
+                    _inducted_by_filter(Subscriber, sub),
                 )
             )
             subs = (await db.execute(stmt)).scalars().all()
@@ -1047,6 +1126,7 @@ async def get_inductions(
                     "referralSource": f"{sub.owner_name} ({sub.business_name})",
                     "verificationStatus": "Active Member",
                     "rewardEligibility": "Eligible (1000 Pts)",
+                    "rewardPoints": 1000,
                     "claimStatus": s.benefit_claim_status or "Credited",
                 })
 
@@ -1055,12 +1135,7 @@ async def get_inductions(
             stmt = select(Beneficiary).where(
                 and_(
                     Beneficiary.is_deleted == False,
-                    or_(
-                        Beneficiary.subscriber_name == sub.business_name,
-                        Beneficiary.referrer_name == sub.owner_name,
-                        Beneficiary.referrer_phone == sub.phone,
-                        Beneficiary.referrer_phone == sub.whatsapp_number,
-                    )
+                    _inducted_by_filter(Beneficiary, sub, match_business_name=True),
                 )
             )
             bens = (await db.execute(stmt)).scalars().all()
@@ -1076,6 +1151,7 @@ async def get_inductions(
                     "referralSource": f"{sub.owner_name} ({sub.business_name})",
                     "verificationStatus": b.status or "Active",
                     "rewardEligibility": "Eligible (250 Pts)",
+                    "rewardPoints": 250,
                     "claimStatus": b.benefit_claim_status or "Credited",
                 })
 
@@ -1143,6 +1219,26 @@ async def create_referral(
 # 8. NOTIFICATIONS
 # ============================================================================
 
+# ============================================================================
+# RENEWAL REMINDERS (one month before subscription expiry)
+# ============================================================================
+
+@router.post("/renewal-reminders/run")
+async def run_renewal_reminders():
+    """Send renewal reminders now. Also runs automatically in the background every few hours."""
+    from .. import database as _database
+    from ..services.renewal_reminders import send_renewal_reminders
+    return await send_renewal_reminders(_database.async_session)
+
+
+@router.get("/renewals/upcoming")
+async def get_upcoming_renewals(days: int = Query(30, ge=1, le=365)):
+    """Subscribers whose subscription expires within the next `days` days."""
+    from .. import database as _database
+    from ..services.renewal_reminders import upcoming_renewals
+    return await upcoming_renewals(_database.async_session, days=days)
+
+
 @router.get("/notifications")
 async def get_notifications(
     user_type: str = Query(...),
@@ -1209,23 +1305,157 @@ async def get_jobs(db: AsyncSession = Depends(get_async_session)):
     return res.scalars().all()
 
 
+JOB_TYPES = ("Full Time", "Part Time", "Contract", "Internship", "Immediate", "Work From Home")
+
+
+def _validate_job(data: JobCreate) -> dict:
+    """Server-side checks for the job posting form. Returns cleaned values or raises 422."""
+    errors = {}
+    clean = lambda v: (v or "").strip()
+    business = clean(data.business_name)
+    title = clean(data.job_title)
+    location = clean(data.location)
+    desc_ = clean(data.description)
+    qual = clean(data.qualification)
+    pref = clean(data.candidate_preference)
+    exp = clean(data.experience)
+    salary = clean(data.salary_range)
+    phone = "".join(ch for ch in clean(data.contact_phone) if ch.isdigit())
+    posted = clean(data.posted_date) or datetime.utcnow().strftime("%Y-%m-%d")
+    job_type = clean(data.job_type) or "Full Time"
+
+    if len(business) < 2:
+        errors["business_name"] = "Company name is required."
+    if not (2 <= len(title) <= 100):
+        errors["job_title"] = "Job role must be 2 to 100 characters."
+    if len(desc_) < 20:
+        errors["description"] = "Job description must be at least 20 characters."
+    if len(qual) < 2:
+        errors["qualification"] = "Qualification is required."
+    if data.openings is None or not (1 <= data.openings <= 1000):
+        errors["openings"] = "Number of openings must be between 1 and 1000."
+    try:
+        datetime.strptime(posted, "%Y-%m-%d")
+    except ValueError:
+        errors["posted_date"] = "Posted date must be a valid date (YYYY-MM-DD)."
+    if job_type not in JOB_TYPES:
+        errors["job_type"] = f"Job type must be one of: {', '.join(JOB_TYPES)}."
+    if len(pref) < 2:
+        errors["candidate_preference"] = "Candidate preference is required."
+    if len(exp) < 1:
+        errors["experience"] = "Experience is required."
+    if len(salary) < 1:
+        errors["salary_range"] = "Salary is required."
+    if len(location) < 2:
+        errors["location"] = "Location is required."
+    if phone and not (len(phone) == 10 and phone[0] in "6789"):
+        errors["contact_phone"] = "Contact phone must be a valid 10-digit mobile number."
+    if errors:
+        raise HTTPException(status_code=422, detail={"message": "Please fix the highlighted fields.", "errors": errors})
+    return dict(
+        business_name=business, job_title=title, job_type=job_type, location=location,
+        salary_range=salary, description=desc_, contact_phone=phone or None,
+        qualification=qual, openings=data.openings, posted_date=posted,
+        candidate_preference=pref, experience=exp,
+    )
+
+
 @router.post("/jobs", status_code=status.HTTP_201_CREATED)
 async def create_job(data: JobCreate, db: AsyncSession = Depends(get_async_session)):
-    job = PortalJob(
-        subscriber_id=data.subscriber_id,
-        business_name=data.business_name,
-        job_title=data.job_title,
-        job_type=data.job_type or "Full Time",
-        location=data.location,
-        salary_range=data.salary_range,
-        description=data.description,
-        contact_phone=data.contact_phone,
-        status="Active",
-    )
+    values = _validate_job(data)
+    if data.subscriber_id:
+        sub = await db.get(Subscriber, data.subscriber_id)
+        if not sub or getattr(sub, "is_deleted", False):
+            raise HTTPException(status_code=404, detail="Subscriber not found")
+        # Company name always comes from the subscriber who posts the job.
+        values["business_name"] = sub.business_name or values["business_name"]
+    job = PortalJob(subscriber_id=data.subscriber_id, status="Active", **values)
     db.add(job)
     await db.commit()
     await db.refresh(job)
     return job
+
+
+@router.get("/subscriber/{subscriber_id}/jobs")
+async def get_subscriber_jobs(subscriber_id: int, db: AsyncSession = Depends(get_async_session)):
+    """Jobs posted by one subscriber, each with the beneficiaries who applied."""
+    jobs = (await db.execute(
+        select(PortalJob).where(PortalJob.subscriber_id == subscriber_id).order_by(desc(PortalJob.id))
+    )).scalars().all()
+    job_ids = [j.id for j in jobs]
+    apps = []
+    if job_ids:
+        apps = (await db.execute(
+            select(PortalJobApplication).where(PortalJobApplication.job_id.in_(job_ids)).order_by(desc(PortalJobApplication.id))
+        )).scalars().all()
+    ben_ids = list({a.beneficiary_id for a in apps})
+    bens = {}
+    if ben_ids:
+        rows = (await db.execute(select(Beneficiary).where(Beneficiary.id.in_(ben_ids)))).scalars().all()
+        bens = {b.id: b for b in rows}
+    by_job = {}
+    for a in apps:
+        b = bens.get(a.beneficiary_id)
+        by_job.setdefault(a.job_id, []).append({
+            "id": a.id,
+            "job_id": a.job_id,
+            "beneficiary_id": a.beneficiary_id,
+            "beneficiary_name": a.beneficiary_name,
+            "status": a.status,
+            "applied_at": a.created_at,
+            "phone": getattr(b, "whatsapp_number", None) if b else None,
+            "email": getattr(b, "email", None) if b else None,
+            "qualification": getattr(b, "qualification", None) if b else None,
+            "location": getattr(b, "location", None) if b else None,
+            "occupation": getattr(b, "occupation", None) if b else None,
+            "resume": getattr(b, "resume", None) if b else None,
+        })
+    out = []
+    for j in jobs:
+        d = {c.name: getattr(j, c.name) for c in j.__table__.columns}
+        d["applications"] = by_job.get(j.id, [])
+        d["application_count"] = len(d["applications"])
+        out.append(d)
+    return out
+
+
+@router.patch("/jobs/{job_id}/status")
+async def subscriber_update_job_status(job_id: int, data: JobStatusUpdate, db: AsyncSession = Depends(get_async_session)):
+    job = await db.get(PortalJob, job_id)
+    if not job or job.subscriber_id != data.subscriber_id:
+        raise HTTPException(status_code=404, detail="Job opening not found")
+    job.status = "Closed" if data.status.strip().lower() in ("closed", "close") else "Active"
+    await db.commit()
+    await db.refresh(job)
+    return job
+
+
+@router.patch("/jobs/applications/{application_id}/status")
+async def update_job_application_status(
+    application_id: int, data: JobApplicationStatusUpdate, db: AsyncSession = Depends(get_async_session)
+):
+    allowed = {"applied": "Applied", "shortlisted": "Shortlisted", "selected": "Selected", "rejected": "Rejected"}
+    new_status = allowed.get(data.status.strip().lower())
+    if not new_status:
+        raise HTTPException(status_code=422, detail="Status must be Applied, Shortlisted, Selected or Rejected")
+    app_row = await db.get(PortalJobApplication, application_id)
+    if not app_row:
+        raise HTTPException(status_code=404, detail="Application not found")
+    job = await db.get(PortalJob, app_row.job_id)
+    if not job or job.subscriber_id != data.subscriber_id:
+        raise HTTPException(status_code=404, detail="Application not found")
+    app_row.status = new_status
+    await db.commit()
+    return {"id": app_row.id, "status": app_row.status}
+
+
+@router.get("/jobs/applied")
+async def get_applied_jobs(beneficiary_id: int, db: AsyncSession = Depends(get_async_session)):
+    """Applications made by one beneficiary (used to show 'Applied' on job cards)."""
+    rows = (await db.execute(
+        select(PortalJobApplication).where(PortalJobApplication.beneficiary_id == beneficiary_id)
+    )).scalars().all()
+    return [{"job_id": a.job_id, "status": a.status, "applied_at": a.created_at} for a in rows]
 
 
 @router.post("/jobs/{job_id}/apply", status_code=status.HTTP_201_CREATED)
@@ -1237,6 +1467,15 @@ async def apply_job(
     job = await db.get(PortalJob, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job opening not found")
+    if (job.status or "Active") != "Active":
+        raise HTTPException(status_code=400, detail="This job opening is closed")
+    existing = (await db.execute(
+        select(PortalJobApplication).where(
+            and_(PortalJobApplication.job_id == job_id, PortalJobApplication.beneficiary_id == data.beneficiary_id)
+        )
+    )).scalars().first()
+    if existing:
+        return {"status": "applied", "applicationId": existing.id, "jobTitle": job.job_title, "alreadyApplied": True}
 
     app = PortalJobApplication(
         job_id=job_id,
@@ -1373,3 +1612,65 @@ async def get_subscriber_profile(
         "joined_date": sub.joined_date,
     }
 
+
+
+# ============================================================================
+# 11. ADMIN OVERVIEW (read-mostly endpoints for the admin dashboard)
+# ============================================================================
+
+class AdminJobStatusUpdate(BaseModel):
+    status: str  # "Active" (open) or "Closed"
+
+
+def _row_to_dict(obj) -> dict:
+    return {c.name: getattr(obj, c.name) for c in obj.__table__.columns}
+
+
+@router.get("/admin/jobs")
+async def admin_list_jobs(db: AsyncSession = Depends(get_async_session)):
+    """All jobs (open and closed) with their application counts."""
+    jobs = (await db.execute(select(PortalJob).order_by(desc(PortalJob.id)))).scalars().all()
+    counts_res = await db.execute(
+        select(PortalJobApplication.job_id, func.count(PortalJobApplication.id)).group_by(PortalJobApplication.job_id)
+    )
+    counts = {job_id: n for job_id, n in counts_res.all()}
+    out = []
+    for j in jobs:
+        d = _row_to_dict(j)
+        d["application_count"] = counts.get(j.id, 0)
+        out.append(d)
+    return out
+
+
+@router.patch("/admin/jobs/{job_id}/status")
+async def admin_update_job_status(
+    job_id: int,
+    data: AdminJobStatusUpdate,
+    db: AsyncSession = Depends(get_async_session),
+):
+    job = await db.get(PortalJob, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job opening not found")
+    new_status = "Closed" if data.status.strip().lower() in ("closed", "close") else "Active"
+    job.status = new_status
+    await db.commit()
+    await db.refresh(job)
+    return job
+
+
+@router.get("/admin/rewards")
+async def admin_list_rewards(db: AsyncSession = Depends(get_async_session)):
+    """Every reward record and claim across all members."""
+    records = (await db.execute(select(RewardRecord).order_by(desc(RewardRecord.id)))).scalars().all()
+    claims = (await db.execute(select(RewardClaim).order_by(desc(RewardClaim.id)))).scalars().all()
+    return {
+        "records": [_row_to_dict(r) for r in records],
+        "claims": [_row_to_dict(c) for c in claims],
+    }
+
+
+@router.get("/admin/transactions")
+async def admin_list_transactions(db: AsyncSession = Depends(get_async_session)):
+    """Every business transaction across all members."""
+    rows = (await db.execute(select(PortalTransaction).order_by(desc(PortalTransaction.id)))).scalars().all()
+    return [_row_to_dict(r) for r in rows]

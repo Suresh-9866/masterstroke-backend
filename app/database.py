@@ -62,7 +62,16 @@ def build_async_engine_and_session(raw_url: str):
         connect_args["server_settings"] = {"options": f"endpoint={endpoint_id}"}
 
     final_url = urlunparse(parsed)
-    eng = create_async_engine(final_url, connect_args=connect_args, future=True, echo=False)
+    # pool_pre_ping / pool_recycle: the hosted database suspends idle connections;
+    # without these the first request after idle waits on a dead connection.
+    eng = create_async_engine(
+        final_url,
+        connect_args=connect_args,
+        future=True,
+        echo=False,
+        pool_pre_ping=True,
+        pool_recycle=280,
+    )
     sess = sessionmaker(eng, class_=AsyncSession, expire_on_commit=False)
     return eng, sess
 
@@ -75,47 +84,101 @@ async def get_async_session() -> AsyncSession:
     async with async_session() as session:
         yield session
 
+# Columns added after the first release. They are checked with ONE query on startup and
+# only the missing ones are added. Before, ~35 separate ALTER statements ran on every start,
+# which made the first login after the server woke up much slower.
+_EXTRA_COLUMNS = {
+    "subscribers": [
+        ("is_deleted", "BOOLEAN DEFAULT FALSE"),
+        ("ad_image", "VARCHAR"),
+        ("ad_description", "VARCHAR"),
+        ("ad_start_date", "VARCHAR"),
+        ("ad_end_date", "VARCHAR"),
+        ("business_sub_category", "VARCHAR"),
+        ("established_year", "VARCHAR"),
+        ("gender", "VARCHAR"),
+        ("address", "VARCHAR"),
+        ("whatsapp_number", "VARCHAR"),
+        ("gst_number", "VARCHAR"),
+        ("about_business", "VARCHAR"),
+        ("target_customers", "VARCHAR"),
+        ("enrollment_duration", "VARCHAR"),
+        ("renewal_date", "VARCHAR"),
+        ("referrer_type", "VARCHAR"),
+        ("referrer_name", "VARCHAR"),
+        ("referrer_phone", "VARCHAR"),
+        ("logo", "VARCHAR"),
+        ("number_of_renewals", "INTEGER DEFAULT 0"),
+        ("password_hash", "VARCHAR"),
+        ("is_password_set", "BOOLEAN DEFAULT FALSE"),
+    ],
+    "beneficiaries": [
+        ("is_deleted", "BOOLEAN DEFAULT FALSE"),
+        ("address", "VARCHAR"),
+        ("qualification", "VARCHAR"),
+        ("year_of_passing", "VARCHAR"),
+        ("resume", "VARCHAR"),
+        ("joined_date", "VARCHAR"),
+        ("referrer_type", "VARCHAR"),
+        ("referrer_name", "VARCHAR"),
+        ("referrer_phone", "VARCHAR"),
+        ("password_hash", "VARCHAR"),
+        ("is_password_set", "BOOLEAN DEFAULT FALSE"),
+    ],
+    "portal_jobs": [
+        ("qualification", "VARCHAR"),
+        ("openings", "INTEGER DEFAULT 1"),
+        ("posted_date", "VARCHAR"),
+        ("candidate_preference", "VARCHAR"),
+        ("experience", "VARCHAR"),
+    ],
+}
+_VARCHAR_COLUMNS = {"user_profile": ["role", "status"]}
+
+
+async def _apply_column_migrations(conn):
+    tables = list(_EXTRA_COLUMNS) + [t for t in _VARCHAR_COLUMNS if t not in _EXTRA_COLUMNS]
+    rows = (await conn.execute(
+        text(
+            "SELECT table_name, column_name, data_type FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = ANY(:tables)"
+        ),
+        {"tables": tables},
+    )).all()
+    existing = {(r[0], r[1]): r[2] for r in rows}
+
+    for table, columns in _EXTRA_COLUMNS.items():
+        missing = [(c, d) for c, d in columns if (table, c) not in existing]
+        if missing:
+            clauses = ", ".join(f"ADD COLUMN IF NOT EXISTS {c} {d}" for c, d in missing)
+            await conn.execute(text(f"ALTER TABLE {table} {clauses};"))
+
+    for table, columns in _VARCHAR_COLUMNS.items():
+        for col in columns:
+            dtype = existing.get((table, col))
+            if dtype is not None and dtype != "character varying":
+                await conn.execute(text(f"ALTER TABLE {table} ALTER COLUMN {col} TYPE VARCHAR USING {col}::VARCHAR;"))
+
+
+async def _apply_sqlite_column_migrations(conn):
+    """SQLite has no information_schema / ADD COLUMN IF NOT EXISTS; add missing columns one by one."""
+    for table in ("portal_jobs",):
+        rows = (await conn.execute(text(f"PRAGMA table_info({table})"))).all()
+        have = {r[1] for r in rows}
+        for col, ddl in _EXTRA_COLUMNS.get(table, []):
+            if col not in have:
+                await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}"))
+
+
 async def init_db():
     global engine, async_session
     try:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
             if "sqlite" not in str(engine.url):
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE;"))
-                await conn.execute(text("ALTER TABLE beneficiaries ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS ad_image VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS ad_description VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS ad_start_date VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS ad_end_date VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS business_sub_category VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS established_year VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS gender VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS address VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS whatsapp_number VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS gst_number VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS about_business VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS target_customers VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS enrollment_duration VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS renewal_date VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS referrer_type VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS referrer_name VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS referrer_phone VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS logo VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS number_of_renewals INTEGER DEFAULT 0;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS password_hash VARCHAR;"))
-                await conn.execute(text("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS is_password_set BOOLEAN DEFAULT FALSE;"))
-                await conn.execute(text("ALTER TABLE beneficiaries ADD COLUMN IF NOT EXISTS address VARCHAR;"))
-                await conn.execute(text("ALTER TABLE beneficiaries ADD COLUMN IF NOT EXISTS qualification VARCHAR;"))
-                await conn.execute(text("ALTER TABLE beneficiaries ADD COLUMN IF NOT EXISTS year_of_passing VARCHAR;"))
-                await conn.execute(text("ALTER TABLE beneficiaries ADD COLUMN IF NOT EXISTS resume VARCHAR;"))
-                await conn.execute(text("ALTER TABLE beneficiaries ADD COLUMN IF NOT EXISTS joined_date VARCHAR;"))
-                await conn.execute(text("ALTER TABLE beneficiaries ADD COLUMN IF NOT EXISTS referrer_type VARCHAR;"))
-                await conn.execute(text("ALTER TABLE beneficiaries ADD COLUMN IF NOT EXISTS referrer_name VARCHAR;"))
-                await conn.execute(text("ALTER TABLE beneficiaries ADD COLUMN IF NOT EXISTS referrer_phone VARCHAR;"))
-                await conn.execute(text("ALTER TABLE beneficiaries ADD COLUMN IF NOT EXISTS password_hash VARCHAR;"))
-                await conn.execute(text("ALTER TABLE beneficiaries ADD COLUMN IF NOT EXISTS is_password_set BOOLEAN DEFAULT FALSE;"))
-                await conn.execute(text("ALTER TABLE user_profile ALTER COLUMN role TYPE VARCHAR USING role::VARCHAR;"))
-                await conn.execute(text("ALTER TABLE user_profile ALTER COLUMN status TYPE VARCHAR USING status::VARCHAR;"))
+                await _apply_column_migrations(conn)
+            else:
+                await _apply_sqlite_column_migrations(conn)
     except Exception as exc:
         logging.warning("Primary database connection unavailable (%s). Falling back to local SQLite database (wings.db)...", exc)
         sqlite_url = "sqlite+aiosqlite:///./wings.db"
@@ -123,6 +186,7 @@ async def init_db():
         async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            await _apply_sqlite_column_migrations(conn)
 
     # Seed default admin user if user_profile table is empty
     try:

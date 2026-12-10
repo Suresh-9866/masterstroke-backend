@@ -15,3 +15,5 @@ from . import subscriber  # noqa: F401
 from . import beneficiary  # noqa: F401
 from . import user_session  # noqa: F401
 from . import portal  # noqa: F401
+from . import password_reset  # noqa: F401
+from . import business_referral  # noqa: F401

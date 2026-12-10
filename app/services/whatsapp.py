@@ -101,3 +101,36 @@ def send_portal_welcome_whatsapp(to_phone: str, member_name: str, portal_type: s
     except Exception as e:
         print(f"[WhatsApp Error] Failed to send to {clean_phone}: {e}")
         return False
+
+
+def send_whatsapp_text(to_phone: str, text: str) -> bool:
+    """
+    Sends a plain WhatsApp text via Meta Cloud API.
+    Returns False (and only logs) when Meta credentials are not configured.
+    Note: Meta only delivers free-form text inside a 24h customer-service window;
+    outside it an approved template is required.
+    """
+    if not to_phone or not text:
+        return False
+    clean_phone = "".join(filter(str.isdigit, to_phone))
+    if len(clean_phone) == 10:
+        clean_phone = "91" + clean_phone
+
+    print(f"[WhatsApp Notification] >>> +{clean_phone}: {text}")
+
+    phone_number_id = os.getenv("META_WA_PHONE_NUMBER_ID", "")
+    access_token = os.getenv("META_WA_ACCESS_TOKEN", "")
+    if not phone_number_id or not access_token:
+        return False
+
+    url = f"https://graph.facebook.com/v18.0/{phone_number_id}/messages"
+    headers = {"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"}
+    payload = {"messaging_product": "whatsapp", "to": clean_phone, "type": "text", "text": {"body": text}}
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            res = client.post(url, json=payload, headers=headers)
+            print(f"[WhatsApp Meta API] Status: {res.status_code}, Response: {res.text}")
+            return res.status_code == 200
+    except Exception as e:
+        print(f"[WhatsApp Error] Failed to send to {clean_phone}: {e}")
+        return False

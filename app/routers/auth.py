@@ -72,7 +72,7 @@ async def refresh_token(data: RefreshIn):
         "refresh_token": data.refresh_token,
     }
     async with httpx.AsyncClient() as c:
-        r = await c.post(token_url, data=payload, timeout=10)
+        r = await c.post(token_url, data=payload, timeout=5)
         r.raise_for_status()
         return r.json()
 
@@ -157,7 +157,7 @@ async def login(data: LoginIn, db: AsyncSession = Depends(get_async_session)):
         }
         async with httpx.AsyncClient() as c:
             try:
-                r = await c.post(token_url, data=payload, timeout=10)
+                r = await c.post(token_url, data=payload, timeout=5)
                 r.raise_for_status()
                 return r.json()
             except httpx.HTTPStatusError as e:

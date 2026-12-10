@@ -8,6 +8,7 @@ from ..database import get_async_session
 from ..models.beneficiary import Beneficiary
 from ..services.whatsapp import send_whatsapp_template, send_portal_welcome_whatsapp
 from .portal import hash_password, DEFAULT_PORTAL_PASSWORD
+from ..utils.validation import check_changed_fields, check_email, check_fields, check_phone, check_required
 
 router = APIRouter(prefix="/beneficiaries", tags=["beneficiaries"])
 
@@ -55,6 +56,18 @@ class BeneficiarySignup(BaseModel):
     gender: Optional[str] = None
     password: Optional[str] = None
 
+def _required_phone(value, label):
+    check_phone(value, label, required=True)
+
+
+_BENEFICIARY_RULES = {
+    "beneficiary_name": (check_required, "Beneficiary name"),
+    "whatsapp_number": (_required_phone, "WhatsApp number"),
+    "email": (check_email, "Email"),
+    "referrer_phone": (check_phone, "Referrer phone"),
+}
+
+
 class BeneficiaryUpdate(BaseModel):
     beneficiary_name: Optional[str] = None
     status: Optional[str] = None
@@ -99,6 +112,7 @@ async def get_beneficiary(beneficiary_id: int, db: AsyncSession = Depends(get_as
 
 @router.post("/", status_code=status.HTTP_201_CREATED)
 async def create_beneficiary(data: BeneficiaryCreate, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_async_session)):
+    check_fields(data.model_dump(), _BENEFICIARY_RULES)
     beneficiary = Beneficiary(
         beneficiary_name=data.beneficiary_name,
         status=data.status or "Active",
@@ -144,6 +158,7 @@ async def create_beneficiary(data: BeneficiaryCreate, background_tasks: Backgrou
 
 @router.post("/signup", status_code=status.HTTP_201_CREATED)
 async def signup_beneficiary(data: BeneficiarySignup, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_async_session)):
+    check_fields(data.model_dump(), _BENEFICIARY_RULES)
     beneficiary = Beneficiary(
         beneficiary_name=data.beneficiary_name,
         status="Active",
@@ -191,6 +206,7 @@ async def update_beneficiary(beneficiary_id: int, data: BeneficiaryUpdate, db: A
         raise HTTPException(status_code=404, detail="Beneficiary not found")
 
     update_data = data.model_dump(exclude_unset=True)
+    check_changed_fields(update_data, beneficiary, _BENEFICIARY_RULES)
     for field, val in update_data.items():
         setattr(beneficiary, field, val)
 

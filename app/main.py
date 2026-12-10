@@ -12,6 +12,8 @@ from fastapi.staticfiles import StaticFiles
 
 from .routers import health, auth
 from .routers import otp_stub, category, business, admin, transactions, subscribers, beneficiaries, upload, employees, portal
+from .routers import password_reset
+from .routers import business_referrals
 from .config import Settings
 from pathlib import Path
 import logging
@@ -48,6 +50,8 @@ app.include_router(beneficiaries.router)
 app.include_router(upload.router)
 app.include_router(employees.router)
 app.include_router(portal.router)
+app.include_router(password_reset.router)
+app.include_router(business_referrals.router)
 
 # mount media directory (ensure it exists first)
 media_root = settings.MEDIA_ROOT
@@ -61,9 +65,14 @@ except Exception as exc:
 
 from .database import init_db
 
+from . import database as _database
+from .services.renewal_reminders import start_renewal_reminder_loop
+
 @app.on_event("startup")
 async def on_startup():
     await init_db()
+    # Background job: notify subscribers one month before their renewal date.
+    start_renewal_reminder_loop(lambda: _database.async_session)
 
 @app.get("/ready")
 async def ready():

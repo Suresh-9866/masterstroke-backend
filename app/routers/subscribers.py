@@ -8,6 +8,10 @@ from ..database import get_async_session
 from ..models.subscriber import Subscriber
 from ..services.whatsapp import send_whatsapp_template, send_portal_welcome_whatsapp
 from .portal import hash_password, DEFAULT_PORTAL_PASSWORD
+from ..utils.validation import (
+    check_changed_fields, check_fields, check_gst, check_non_negative,
+    check_phone, check_required, check_website_or_email,
+)
 
 
 router = APIRouter(prefix="/subscribers", tags=["subscribers"])
@@ -47,6 +51,19 @@ class SubscriberCreate(BaseModel):
     ad_end_date: Optional[str] = None
     logo: Optional[str] = None
     number_of_renewals: Optional[int] = 0
+
+_SUBSCRIBER_RULES = {
+    "business_name": (check_required, "Business name"),
+    "owner_name": (check_required, "Owner name"),
+    "phone": (check_phone, "Contact number"),
+    "whatsapp_number": (check_phone, "WhatsApp number"),
+    "referrer_phone": (check_phone, "Referrer phone"),
+    "email": (check_website_or_email, "Website / email"),
+    "gst_number": (check_gst, "GST number"),
+    "total_business_taken": (check_non_negative, "Total business taken"),
+    "total_business_given": (check_non_negative, "Total business given"),
+}
+
 
 class SubscriberUpdate(BaseModel):
     business_name: Optional[str] = None
@@ -102,6 +119,7 @@ async def get_subscriber(subscriber_id: int, db: AsyncSession = Depends(get_asyn
 
 @router.post("/", status_code=status.HTTP_201_CREATED)
 async def create_subscriber(data: SubscriberCreate, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_async_session)):
+    check_fields(data.model_dump(), _SUBSCRIBER_RULES)
     subscriber = Subscriber(
         business_name=data.business_name,
         business_category=data.business_category,
@@ -167,6 +185,7 @@ async def update_subscriber(subscriber_id: int, data: SubscriberUpdate, db: Asyn
         raise HTTPException(status_code=404, detail="Subscriber not found")
 
     update_data = data.model_dump(exclude_unset=True)
+    check_changed_fields(update_data, subscriber, _SUBSCRIBER_RULES)
     for field, val in update_data.items():
         setattr(subscriber, field, val)
 

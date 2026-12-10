@@ -7,6 +7,7 @@ from datetime import datetime
 
 from ..database import get_async_session
 from ..models.user_profile import UserProfile
+from ..utils.validation import check_email, check_phone, check_required, fail
 
 router = APIRouter(prefix="/employees", tags=["employees"])
 
@@ -75,6 +76,12 @@ async def list_employees(db: AsyncSession = Depends(get_async_session)):
 @router.post("/", response_model=EmployeeOut, status_code=status.HTTP_201_CREATED)
 async def create_employee(data: EmployeeCreate, db: AsyncSession = Depends(get_async_session)):
     """Creates a new employee profile with credentials for system login."""
+    check_required(data.full_name, "Full name")
+    check_required(data.username, "Username")
+    check_email(data.email, "Email")
+    check_phone(data.phone_number, "Phone number")
+    if len(data.password or "") < 6:
+        fail("Password", "must be at least 6 characters")
     if data.username:
         stmt = select(UserProfile).where(UserProfile.username == data.username)
         res = await db.execute(stmt)
@@ -126,6 +133,17 @@ async def update_employee(employee_id: str, data: EmployeeUpdate, db: AsyncSessi
     user = res.scalars().first()
     if not user:
         raise HTTPException(status_code=404, detail="Employee not found")
+
+    if data.full_name is not None:
+        check_required(data.full_name, "Full name")
+    if data.username is not None:
+        check_required(data.username, "Username")
+    if data.email and data.email != user.email:
+        check_email(data.email, "Email")
+    if data.phone_number and data.phone_number != user.phone_number:
+        check_phone(data.phone_number, "Phone number")
+    if data.password and len(data.password) < 6:
+        fail("Password", "must be at least 6 characters")
 
     if data.full_name is not None:
         user.full_name = data.full_name
