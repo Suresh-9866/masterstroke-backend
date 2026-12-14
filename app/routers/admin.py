@@ -12,6 +12,7 @@ from ..models.user_profile import UserProfile
 from ..models.audit_log import AuditLog
 from ..services import keycloak_admin
 from ..services.audit import log_audit
+from ..services.app_settings import get_setting, save_setting
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -178,19 +179,19 @@ async def audit_logs(
     return result.scalars().all()
 
 
-# System settings storage for admin configurations
-system_settings = {
-    "hero_banner_url": "/images/ad1.jpg"
-}
+DEFAULT_HERO_BANNER = "/images/ad1.jpg"
+HERO_BANNER_KEY = "hero_banner_url"
 
 class HeroBannerUpdate(BaseModel):
     hero_banner_url: str
 
 @router.get("/hero-banner")
-async def get_hero_banner():
-    return {"hero_banner_url": system_settings.get("hero_banner_url", "/images/ad1.jpg")}
+async def get_hero_banner(db: AsyncSession = Depends(get_async_session)):
+    saved = await get_setting(db, HERO_BANNER_KEY)
+    return {"hero_banner_url": saved or DEFAULT_HERO_BANNER}
 
 @router.post("/hero-banner")
-async def update_hero_banner(body: HeroBannerUpdate):
-    system_settings["hero_banner_url"] = body.hero_banner_url
-    return {"hero_banner_url": system_settings["hero_banner_url"], "message": "Hero banner updated successfully"}
+async def update_hero_banner(body: HeroBannerUpdate, db: AsyncSession = Depends(get_async_session)):
+    url = body.hero_banner_url.strip() or DEFAULT_HERO_BANNER
+    await save_setting(db, HERO_BANNER_KEY, url)
+    return {"hero_banner_url": url, "message": "Hero banner updated successfully"}

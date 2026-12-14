@@ -1,3 +1,5 @@
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,7 +12,7 @@ from ..services.whatsapp import send_whatsapp_template, send_portal_welcome_what
 from .portal import hash_password, DEFAULT_PORTAL_PASSWORD
 from ..utils.validation import (
     check_changed_fields, check_fields, check_gst, check_non_negative,
-    check_phone, check_required, check_website_or_email,
+    check_phone, check_required, check_website_or_email, fail,
 )
 
 
@@ -63,6 +65,30 @@ _SUBSCRIBER_RULES = {
     "total_business_taken": (check_non_negative, "Total business taken"),
     "total_business_given": (check_non_negative, "Total business given"),
 }
+
+
+def _name_key(value: Optional[str]) -> str:
+    return " ".join((value or "").split()).casefold()
+
+
+def _phone_key(value: Optional[str]) -> str:
+    """Last 10 digits, so +91 98765 43210 and 9876543210 count as the same number."""
+    return re.sub(r"\D", "", value or "")[-10:]
+
+
+async def _check_duplicate(
+    db: AsyncSession, business_name: Optional[str], phone: Optional[str], exclude_id: Optional[int] = None
+) -> None:
+    """Reject a second active subscriber with the same business name and phone number."""
+    name, number = _name_key(business_name), _phone_key(phone)
+    if not name or not number:
+        return
+    rows = (await db.execute(
+        select(Subscriber.id, Subscriber.business_name, Subscriber.phone).where(Subscriber.is_deleted == False)  # noqa: E712
+    )).all()
+    for row in rows:
+        if row.id != exclude_id and _name_key(row.business_name) == name and _phone_key(row.phone) == number:
+            fail("Duplicate subscriber", f'"{row.business_name}" is already registered with this phone number')
 
 
 class SubscriberUpdate(BaseModel):
@@ -120,6 +146,7 @@ async def get_subscriber(subscriber_id: int, db: AsyncSession = Depends(get_asyn
 @router.post("/", status_code=status.HTTP_201_CREATED)
 async def create_subscriber(data: SubscriberCreate, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_async_session)):
     check_fields(data.model_dump(), _SUBSCRIBER_RULES)
+    await _check_duplicate(db, data.business_name, data.phone)
     subscriber = Subscriber(
         business_name=data.business_name,
         business_category=data.business_category,
@@ -186,6 +213,10 @@ async def update_subscriber(subscriber_id: int, data: SubscriberUpdate, db: Asyn
 
     update_data = data.model_dump(exclude_unset=True)
     check_changed_fields(update_data, subscriber, _SUBSCRIBER_RULES)
+    new_name = update_data.get("business_name", subscriber.business_name)
+    new_phone = update_data.get("phone", subscriber.phone)
+    if (_name_key(new_name), _phone_key(new_phone)) != (_name_key(subscriber.business_name), _phone_key(subscriber.phone)):
+        await _check_duplicate(db, new_name, new_phone, exclude_id=subscriber_id)
     for field, val in update_data.items():
         setattr(subscriber, field, val)
 
@@ -214,6 +245,7 @@ async def restore_subscriber(subscriber_id: int, db: AsyncSession = Depends(get_
     if not subscriber:
         raise HTTPException(status_code=404, detail="Subscriber not found")
 
+    await _check_duplicate(db, subscriber.business_name, subscriber.phone, exclude_id=subscriber_id)
     subscriber.is_deleted = False
     await db.commit()
     await db.refresh(subscriber)
