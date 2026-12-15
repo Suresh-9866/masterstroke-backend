@@ -11,7 +11,7 @@ class PortalTransaction(Base):
     transaction_type = Column(String, nullable=False)  # "RECEIVED" or "GIVEN"
     business_name = Column(String, nullable=False)
     counterparty_name = Column(String, nullable=False)
-    counterparty_type = Column(String, nullable=True)  # "Subscriber", "Beneficiary", "Customer"
+    counterparty_type = Column(String, nullable=True)  # "Subscriber" or "Beneficiary"
     amount = Column(Float, nullable=False, default=0.0)
     description = Column(String, nullable=True)
     transaction_date = Column(String, nullable=False)

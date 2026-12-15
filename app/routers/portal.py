@@ -79,7 +79,7 @@ class TransactionCreate(BaseModel):
     transaction_type: str  # "RECEIVED" or "GIVEN"
     business_name: str
     counterparty_name: str
-    counterparty_type: Optional[str] = "Customer"
+    counterparty_type: Optional[str] = "Subscriber"
     amount: float
     description: Optional[str] = None
     transaction_date: Optional[str] = None
@@ -711,7 +711,7 @@ async def create_transaction(
         transaction_type=data.transaction_type.upper(),
         business_name=data.business_name,
         counterparty_name=data.counterparty_name,
-        counterparty_type=data.counterparty_type or "Customer",
+        counterparty_type=data.counterparty_type or "Subscriber",
         amount=data.amount,
         description=data.description,
         transaction_date=data.transaction_date or datetime.utcnow().strftime("%Y-%m-%d"),
