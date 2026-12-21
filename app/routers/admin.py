@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from typing import Optional
 
@@ -195,3 +196,64 @@ async def update_hero_banner(body: HeroBannerUpdate, db: AsyncSession = Depends(
     url = body.hero_banner_url.strip() or DEFAULT_HERO_BANNER
     await save_setting(db, HERO_BANNER_KEY, url)
     return {"hero_banner_url": url, "message": "Hero banner updated successfully"}
+
+
+# Image shown on the logout screen. Empty means "use the built-in artwork".
+LOGOUT_IMAGE_KEY = "logout_image_url"
+
+class LogoutImageUpdate(BaseModel):
+    logout_image_url: str = ""
+
+@router.get("/logout-image")
+async def get_logout_image(db: AsyncSession = Depends(get_async_session)):
+    saved = await get_setting(db, LOGOUT_IMAGE_KEY)
+    return {"logout_image_url": saved or ""}
+
+@router.post("/logout-image")
+async def update_logout_image(body: LogoutImageUpdate, db: AsyncSession = Depends(get_async_session)):
+    url = (body.logout_image_url or "").strip()
+    await save_setting(db, LOGOUT_IMAGE_KEY, url)
+    return {"logout_image_url": url, "message": "Logout screen image updated successfully"}
+
+# Image slider shown in "Deals & Offers" on the subscriber dashboard.
+# Stored as a JSON list of {url, title, link}; empty means "no deals yet".
+DEALS_OFFERS_KEY = "deals_offers_slides"
+MAX_DEALS_SLIDES = 10
+
+class DealSlide(BaseModel):
+    url: str
+    title: Optional[str] = ""
+    link: Optional[str] = ""
+
+class DealsOffersUpdate(BaseModel):
+    slides: list[DealSlide] = []
+
+def _clean_slides(raw) -> list[dict]:
+    out = []
+    for s in raw or []:
+        if not isinstance(s, dict):
+            continue
+        url = str(s.get("url") or "").strip()
+        if not url:
+            continue
+        out.append({
+            "url": url,
+            "title": str(s.get("title") or "").strip(),
+            "link": str(s.get("link") or "").strip(),
+        })
+    return out[:MAX_DEALS_SLIDES]
+
+@router.get("/deals-offers")
+async def get_deals_offers(db: AsyncSession = Depends(get_async_session)):
+    saved = await get_setting(db, DEALS_OFFERS_KEY)
+    try:
+        slides = _clean_slides(json.loads(saved)) if saved else []
+    except (ValueError, TypeError):
+        slides = []
+    return {"slides": slides}
+
+@router.post("/deals-offers")
+async def update_deals_offers(body: DealsOffersUpdate, db: AsyncSession = Depends(get_async_session)):
+    slides = _clean_slides([s.model_dump() if hasattr(s, "model_dump") else s.dict() for s in body.slides])
+    await save_setting(db, DEALS_OFFERS_KEY, json.dumps(slides))
+    return {"slides": slides, "message": "Deals & Offers slider updated successfully"}
