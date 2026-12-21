@@ -1610,6 +1610,13 @@ async def get_subscriber_profile(
         "total_rewards_gained": sub.total_rewards_gained or 0,
         "status": sub.status,
         "joined_date": sub.joined_date,
+        "email": sub.email,
+        "location": sub.location,
+        "logo": sub.logo,
+        "business_sub_category": sub.business_sub_category,
+        "established_year": sub.established_year,
+        "enrollment_duration": sub.enrollment_duration,
+        "renewal_date": sub.renewal_date,
     }
 
 
