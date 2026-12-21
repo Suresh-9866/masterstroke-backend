@@ -257,3 +257,52 @@ async def update_deals_offers(body: DealsOffersUpdate, db: AsyncSession = Depend
     slides = _clean_slides([s.model_dump() if hasattr(s, "model_dump") else s.dict() for s in body.slides])
     await save_setting(db, DEALS_OFFERS_KEY, json.dumps(slides))
     return {"slides": slides, "message": "Deals & Offers slider updated successfully"}
+
+
+# Advertisements on the beneficiary dashboard. Stored as a JSON list of
+# {url, title, link, placement}; placement is "header" (below the welcome
+# header), "jobs" (after every 2 job cards) or "both". Empty means "no ads".
+BENEFICIARY_ADS_KEY = "beneficiary_ads"
+MAX_BENEFICIARY_ADS = 10
+AD_PLACEMENTS = {"header", "jobs", "both"}
+
+class BeneficiaryAd(BaseModel):
+    url: str
+    title: Optional[str] = ""
+    link: Optional[str] = ""
+    placement: Optional[str] = "both"
+
+class BeneficiaryAdsUpdate(BaseModel):
+    ads: list[BeneficiaryAd] = []
+
+def _clean_ads(raw) -> list[dict]:
+    out = []
+    for a in raw or []:
+        if not isinstance(a, dict):
+            continue
+        url = str(a.get("url") or "").strip()
+        if not url:
+            continue
+        placement = str(a.get("placement") or "both").strip().lower()
+        out.append({
+            "url": url,
+            "title": str(a.get("title") or "").strip(),
+            "link": str(a.get("link") or "").strip(),
+            "placement": placement if placement in AD_PLACEMENTS else "both",
+        })
+    return out[:MAX_BENEFICIARY_ADS]
+
+@router.get("/beneficiary-ads")
+async def get_beneficiary_ads(db: AsyncSession = Depends(get_async_session)):
+    saved = await get_setting(db, BENEFICIARY_ADS_KEY)
+    try:
+        ads = _clean_ads(json.loads(saved)) if saved else []
+    except (ValueError, TypeError):
+        ads = []
+    return {"ads": ads}
+
+@router.post("/beneficiary-ads")
+async def update_beneficiary_ads(body: BeneficiaryAdsUpdate, db: AsyncSession = Depends(get_async_session)):
+    ads = _clean_ads([a.model_dump() if hasattr(a, "model_dump") else a.dict() for a in body.ads])
+    await save_setting(db, BENEFICIARY_ADS_KEY, json.dumps(ads))
+    return {"ads": ads, "message": "Beneficiary ads updated successfully"}
