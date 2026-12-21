@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import get_async_session
 from ..models.subscriber import Subscriber
+from ..services.renewal_plans import renewal_summary
 from ..models.beneficiary import Beneficiary
 from ..models.category import Category
 from ..models.portal import (
@@ -764,6 +765,8 @@ async def get_profile_catalog(
 
     return {
         "subscriber": sub,
+        # Plan, allowed renewals and completed renewals (kept apart from the subscription period).
+        "renewals": renewal_summary(sub),
         "offers": offers_res.scalars().all(),
         "products": products_res.scalars().all(),
         "successStories": stories_res.scalars().all(),

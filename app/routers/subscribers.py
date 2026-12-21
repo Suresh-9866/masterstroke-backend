@@ -10,6 +10,8 @@ from ..database import get_async_session
 from ..models.subscriber import Subscriber
 from ..services.whatsapp import send_whatsapp_template, send_portal_welcome_whatsapp
 from .portal import hash_password, DEFAULT_PORTAL_PASSWORD
+from ..services.renewal_plans import PLAN_LABELS, allowed_renewals, plan_years, renewal_summary
+from ..services.renewal_reminders import _add_years, renewal_date_for
 from ..utils.validation import (
     check_changed_fields, check_fields, check_gst, check_non_negative,
     check_phone, check_required, check_website_or_email, fail,
@@ -91,6 +93,17 @@ async def _check_duplicate(
             fail("Duplicate subscriber", f'"{row.business_name}" is already registered with this phone number')
 
 
+def _check_renewal_count(count: Optional[int], enrollment_duration: Optional[str]) -> None:
+    """Completed renewals must stay between 0 and what the subscriber's plan allows."""
+    count = count or 0
+    if count < 0:
+        fail("Number of renewals", "cannot be negative")
+    allowed = allowed_renewals(enrollment_duration)
+    if count > allowed:
+        plan = PLAN_LABELS.get(plan_years(enrollment_duration), enrollment_duration or "this plan")
+        fail("Number of renewals", f"{plan} allows only {allowed} renewal{'s' if allowed != 1 else ''}")
+
+
 class SubscriberUpdate(BaseModel):
     business_name: Optional[str] = None
     business_category: Optional[str] = None
@@ -146,6 +159,7 @@ async def get_subscriber(subscriber_id: int, db: AsyncSession = Depends(get_asyn
 @router.post("/", status_code=status.HTTP_201_CREATED)
 async def create_subscriber(data: SubscriberCreate, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_async_session)):
     check_fields(data.model_dump(), _SUBSCRIBER_RULES)
+    _check_renewal_count(data.number_of_renewals, data.enrollment_duration)
     await _check_duplicate(db, data.business_name, data.phone)
     subscriber = Subscriber(
         business_name=data.business_name,
@@ -217,12 +231,57 @@ async def update_subscriber(subscriber_id: int, data: SubscriberUpdate, db: Asyn
     new_phone = update_data.get("phone", subscriber.phone)
     if (_name_key(new_name), _phone_key(new_phone)) != (_name_key(subscriber.business_name), _phone_key(subscriber.phone)):
         await _check_duplicate(db, new_name, new_phone, exclude_id=subscriber_id)
+    # Only re-check the renewal count when it or the plan changes, so full-record
+    # saves of older records are not blocked by a count that was already stored.
+    if "number_of_renewals" in update_data or "enrollment_duration" in update_data:
+        new_count = update_data.get("number_of_renewals", subscriber.number_of_renewals)
+        new_plan = update_data.get("enrollment_duration", subscriber.enrollment_duration)
+        if (new_count or 0) != (subscriber.number_of_renewals or 0) or (new_plan or "") != (subscriber.enrollment_duration or ""):
+            _check_renewal_count(new_count, new_plan)
     for field, val in update_data.items():
         setattr(subscriber, field, val)
 
     await db.commit()
     await db.refresh(subscriber)
     return subscriber
+
+@router.get("/{subscriber_id}/renewals")
+async def get_subscriber_renewals(subscriber_id: int, db: AsyncSession = Depends(get_async_session)):
+    """Plan, allowed renewals, completed renewals and renewals left for one subscriber."""
+    subscriber = await db.get(Subscriber, subscriber_id)
+    if not subscriber:
+        raise HTTPException(status_code=404, detail="Subscriber not found")
+    renew_on = renewal_date_for(subscriber)
+    return {"id": subscriber.id, "renewal_date": renew_on.isoformat() if renew_on else None, **renewal_summary(subscriber)}
+
+
+@router.post("/{subscriber_id}/renew")
+async def renew_subscriber(subscriber_id: int, db: AsyncSession = Depends(get_async_session)):
+    """Record one completed renewal.
+
+    Moves the renewal date forward by the plan length (1, 2, 3 or 5 years) and adds one to
+    the completed renewals count. Refused once the plan's allowed renewals are used up.
+    """
+    subscriber = await db.get(Subscriber, subscriber_id)
+    if not subscriber or subscriber.is_deleted:
+        raise HTTPException(status_code=404, detail="Subscriber not found")
+
+    summary = renewal_summary(subscriber)
+    if not summary["can_renew"]:
+        fail(
+            "Renewal limit reached",
+            f"{summary['plan_name']} allows {summary['allowed_renewals']} renewal"
+            f"{'s' if summary['allowed_renewals'] != 1 else ''} and all have been used",
+        )
+
+    current = renewal_date_for(subscriber)
+    if current:
+        subscriber.renewal_date = _add_years(current, summary["plan_years"]).isoformat()
+    subscriber.number_of_renewals = summary["completed_renewals"] + 1
+    await db.commit()
+    await db.refresh(subscriber)
+    return {"subscriber": subscriber, "renewals": renewal_summary(subscriber)}
+
 
 @router.delete("/{subscriber_id}")
 async def delete_subscriber(subscriber_id: int, db: AsyncSession = Depends(get_async_session)):
