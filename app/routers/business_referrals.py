@@ -2,7 +2,6 @@
 import asyncio
 import json
 import math
-import re
 from datetime import datetime, timedelta
 from typing import List, Optional
 
@@ -11,39 +10,24 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import and_, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..config import Settings
 from ..database import get_async_session
 from ..models.business_referral import BusinessReferralGiven
 from ..models.portal import PortalNotification, PortalTransaction, RewardRecord
 from ..models.subscriber import Subscriber
 from ..services.referral_notify import send_business_referral_whatsapp
+from ..services.reward_rules import business_points, get_rules, rate_for
 
-settings = Settings()
 router = APIRouter(prefix="/portal/business-referrals", tags=["business-referrals"])
 
 MAX_AMOUNT = 100_000_000  # ₹10 crore, a sanity cap for typing mistakes
 MAX_ATTACHMENTS = 6
 
 
-def points_per_100() -> int:
-    try:
-        return max(0, int(settings.POINTS_PER_100_INR))
-    except Exception:
-        return 10
-
-
-def calc_reward_points(amount: float) -> int:
-    """Reward points for business given: POINTS_PER_100_INR points for every full ₹100."""
-    if not amount or amount <= 0:
-        return 0
-    return int(math.floor(amount / 100.0)) * points_per_100()
-
-
 def member_code(sub_id: int) -> str:
     return f"WNG-SUB-{100 + sub_id}"
 
 
-def member_card(sub: Subscriber) -> dict:
+def member_card(sub: Subscriber, rules: dict) -> dict:
     return {
         "id": sub.id,
         "member_code": member_code(sub.id),
@@ -53,6 +37,8 @@ def member_card(sub: Subscriber) -> dict:
         "sub_category": sub.business_sub_category,
         "address": sub.address or sub.location,
         "logo": sub.logo,
+        # Points per ₹100 for business given to this member; null means the rate is not set yet.
+        "points_per_100_inr": rate_for(rules, sub.business_category, sub.business_sub_category),
     }
 
 
@@ -120,8 +106,9 @@ async def _active_subscriber(db: AsyncSession, sub_id: int) -> Optional[Subscrib
 
 
 @router.get("/config")
-async def get_config():
-    return {"points_per_100_inr": points_per_100()}
+async def get_config(db: AsyncSession = Depends(get_async_session)):
+    rules = await get_rules(db)
+    return {"points_per_100_inr": rules["points_per_100"], "rules": rules}
 
 
 @router.get("/members")
@@ -134,7 +121,8 @@ async def list_members(
     if exclude_id is not None:
         stmt = stmt.where(Subscriber.id != exclude_id)
     subs = (await db.execute(stmt)).scalars().all()
-    return [member_card(s) for s in subs if s.business_name]
+    rules = await get_rules(db)
+    return [member_card(s, rules) for s in subs if s.business_name]
 
 
 @router.get("/members/{subscriber_id}")
@@ -143,7 +131,7 @@ async def get_member(subscriber_id: int, db: AsyncSession = Depends(get_async_se
     sub = await _active_subscriber(db, subscriber_id)
     if not sub:
         raise HTTPException(status_code=404, detail="This WINGS business was not found or is no longer active")
-    return member_card(sub)
+    return member_card(sub, await get_rules(db))
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -159,7 +147,9 @@ async def create_business_referral(data: BusinessReferralCreate, db: AsyncSessio
         raise HTTPException(status_code=404, detail="The selected subscriber business was not found")
 
     tx_date = data.transaction_date or datetime.utcnow().strftime("%Y-%m-%d")
-    points = calc_reward_points(data.amount)
+    rules = await get_rules(db)
+    rate = rate_for(rules, receiver.business_category, receiver.business_sub_category)
+    points = business_points(data.amount, rate)
 
     given_tx = PortalTransaction(
         user_type="subscriber",
@@ -237,8 +227,12 @@ async def create_business_referral(data: BusinessReferralCreate, db: AsyncSessio
         PortalNotification(
             user_type="subscriber",
             user_id=giver.id,
-            title="Reward points earned",
-            message=f"You earned {points} reward points for {amount_text} business given to {receiver.business_name}.",
+            title="Reward points earned" if points > 0 else "Business referral recorded",
+            message=(
+                f"You earned {points} reward points for {amount_text} business given to {receiver.business_name}."
+                if points > 0
+                else f"Your {amount_text} business given to {receiver.business_name} is recorded. No reward points were added."
+            ),
             category="rewards",
         ),
     ])
@@ -261,7 +255,7 @@ async def create_business_referral(data: BusinessReferralCreate, db: AsyncSessio
     return {
         "id": referral.id,
         "giver_subscriber_id": giver.id,
-        "receiver": member_card(receiver),
+        "receiver": member_card(receiver, rules),
         "amount": referral.amount,
         "description": referral.description,
         "reward_points": referral.reward_points,
@@ -271,13 +265,6 @@ async def create_business_referral(data: BusinessReferralCreate, db: AsyncSessio
         "given_transaction_id": given_tx.id,
         "whatsapp_status": wa_status,
     }
-
-
-def _induction_points(item: dict) -> int:
-    m = re.search(r"(\d[\d,]*)\s*Pts", str(item.get("rewardEligibility") or ""), re.I)
-    if m:
-        return int(m.group(1).replace(",", ""))
-    return 1000 if item.get("type") == "Subscriber" else 250
 
 
 @router.get("/history")
@@ -304,12 +291,13 @@ async def get_history(subscriber_id: int = Query(...), db: AsyncSession = Depend
     )).scalars().all()
     rref_by_tx = {r.received_transaction_id: r for r in received_refs if r.received_transaction_id}
 
+    rules = await get_rules(db)
     items = []
     for t in txs:
         kind = (t.transaction_type or "").upper()
         if kind == "GIVEN":
             r = ref_by_tx.get(t.id)
-            pts = r.reward_points if r else calc_reward_points(t.amount or 0)
+            pts = r.reward_points if r else business_points(t.amount, rules["points_per_100"])
             owner = r.receiver_owner_name if r else None
         else:
             r = rref_by_tx.get(t.id)
@@ -342,16 +330,14 @@ async def get_history(subscriber_id: int = Query(...), db: AsyncSession = Depend
         inductions = await get_inductions(user_type="subscriber", user_id=subscriber_id, filter_type="ALL", db=db)
     except HTTPException:
         inductions = []
-    for i in inductions:
-        i["rewardPoints"] = _induction_points(i)
 
     given = [i for i in items if i["kind"] == "GIVEN"]
     received = [i for i in items if i["kind"] == "RECEIVED"]
     given_points = sum(i["reward_points"] or 0 for i in given)
-    induction_points = sum(i["rewardPoints"] for i in inductions)
+    induction_points = sum(i["rewardPoints"] or 0 for i in inductions)
 
     return {
-        "points_per_100_inr": points_per_100(),
+        "points_per_100_inr": rules["points_per_100"],
         "summary": {
             "total_given": sum(i["amount"] for i in given),
             "total_received": sum(i["amount"] for i in received),

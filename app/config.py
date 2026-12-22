@@ -58,7 +58,6 @@ class Settings(BaseSettings):
     media_root: str | None = Field(None, validation_alias="MEDIA_ROOT")
     MAX_VIDEO_SIZE_MB: int = 50
     MAX_IMAGE_SIZE_MB: int = 5
-    POINTS_PER_100_INR: int = 10
 
 
 

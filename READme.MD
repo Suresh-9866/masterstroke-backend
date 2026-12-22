@@ -67,9 +67,6 @@ MEDIA_ROOT=
 MAX_VIDEO_SIZE_MB=50
 MAX_IMAGE_SIZE_MB=5
 
-# Points config
-POINTS_PER_100_INR=10
-
 # Dev helpers
 DEBUG_RETURN_OTP=false
 ```

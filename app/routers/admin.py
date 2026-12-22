@@ -1,9 +1,9 @@
 import json
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +14,7 @@ from ..models.audit_log import AuditLog
 from ..services import keycloak_admin
 from ..services.audit import log_audit
 from ..services.app_settings import get_setting, save_setting
+from ..services.reward_rules import get_rules, save_rules
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -306,3 +307,30 @@ async def update_beneficiary_ads(body: BeneficiaryAdsUpdate, db: AsyncSession = 
     ads = _clean_ads([a.model_dump() if hasattr(a, "model_dump") else a.dict() for a in body.ads])
     await save_setting(db, BENEFICIARY_ADS_KEY, json.dumps(ads))
     return {"ads": ads, "message": "Beneficiary ads updated successfully"}
+
+
+# Reward point values, edited on the admin Rewards page. A blank (null) value means "not decided yet".
+Points = Optional[int]
+
+class RewardRulesUpdate(BaseModel):
+    subscriber_induction: dict[str, Optional[int]]
+    beneficiary_student_job_seeker: Points = Field(None, ge=0, le=1_000_000)
+    beneficiary_other: Points = Field(None, ge=0, le=1_000_000)
+    points_per_100: Optional[float] = Field(None, ge=0, le=100)
+    bulk_points_per_100: Optional[float] = Field(None, ge=0, le=100)
+    bulk_categories: list[str] = []
+    induction_claimable_from: Optional[date] = None
+
+@router.get("/reward-rules")
+async def get_reward_rules(db: AsyncSession = Depends(get_async_session)):
+    return await get_rules(db)
+
+@router.post("/reward-rules")
+async def update_reward_rules(body: RewardRulesUpdate, db: AsyncSession = Depends(get_async_session)):
+    for years, points in body.subscriber_induction.items():
+        if not years.isdigit() or (points is not None and not 0 <= points <= 1_000_000):
+            raise HTTPException(status_code=422, detail="Subscriber induction points must be between 0 and 10,00,000")
+    rules = body.model_dump(mode="json")
+    rules["bulk_categories"] = [c.strip() for c in body.bulk_categories if c.strip()][:50]
+    await save_rules(db, rules)
+    return rules

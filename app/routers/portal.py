@@ -14,6 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..database import get_async_session
 from ..models.subscriber import Subscriber
 from ..services.renewal_plans import renewal_summary
+from ..services.reward_rules import (
+    beneficiary_induction_points, get_rules, induction_claimable, points_label, subscriber_induction_points,
+)
 from ..models.beneficiary import Beneficiary
 from ..models.category import Category
 from ..models.portal import (
@@ -179,6 +182,21 @@ def _inducted_by_filter(model, sub: Subscriber, match_business_name: bool = Fals
     if phones:
         conds.append(model.referrer_phone.in_(phones))
     return or_(*conds) if conds else false()
+
+
+async def _claimable_induction_points(db: AsyncSession, sub: Subscriber) -> int:
+    """Induction points that count towards the claimable balance (none until the admin sets a start date)."""
+    rules = await get_rules(db)
+    if not rules["induction_claimable_from"]:
+        return 0
+    subs = (await db.execute(select(Subscriber.enrollment_duration, Subscriber.created_at).where(
+        Subscriber.is_deleted == False, Subscriber.id != sub.id, _inducted_by_filter(Subscriber, sub),
+    ))).all()
+    bens = (await db.execute(select(Beneficiary.occupation, Beneficiary.created_at).where(
+        Beneficiary.is_deleted == False, _inducted_by_filter(Beneficiary, sub, match_business_name=True),
+    ))).all()
+    total = sum(subscriber_induction_points(rules, p) or 0 for p, at in subs if induction_claimable(rules, at))
+    return total + sum(beneficiary_induction_points(rules, o) or 0 for o, at in bens if induction_claimable(rules, at))
 
 
 @router.post("/auth/request-otp")
@@ -570,6 +588,7 @@ async def get_dashboard_summary(
 
         rew_sum = totals.rew_sum or 0.0
         total_eligible_rewards = rew_sum if rew_sum > 0 else float(sub.total_rewards_gained or 0)
+        total_eligible_rewards += await _claimable_induction_points(db, sub)
         total_claimed = totals.total_claimed or 0.0
         pending_claims = totals.pending_claims or 0
         remaining_claimable = max(0.0, total_eligible_rewards - total_claimed)
@@ -1037,6 +1056,11 @@ async def get_rewards(
             if ben and ben.total_rewards_gained:
                 total_eligible = float(ben.total_rewards_gained)
 
+    if user_type == "subscriber":
+        member = await db.get(Subscriber, user_id)
+        if member:
+            total_eligible += await _claimable_induction_points(db, member)
+
     remaining_claimable = max(0.0, total_eligible - total_claimed)
 
     return {
@@ -1079,7 +1103,7 @@ async def submit_reward_claim(
         user_type="admin",
         user_id=1,
         title=f"New Reward Claim: {claim_ref}",
-        message=f"{data.user_name} ({user_type}) submitted a claim for ₹{data.amount:,.2f} via {data.payout_method}.",
+        message=f"{data.user_name} ({user_type}) submitted a claim for {data.amount:,.0f} reward points via {data.payout_method}.",
         category="rewards",
     )
     db.add(notif)
@@ -1106,6 +1130,7 @@ async def get_inductions(
         sub = await db.get(Subscriber, user_id)
         if not sub:
             raise HTTPException(status_code=404, detail="Subscriber not found")
+        rules = await get_rules(db)
 
         # Find Subscribers referred by this subscriber
         if filter_type.upper() in ["ALL", "SUBSCRIBER"]:
@@ -1118,6 +1143,7 @@ async def get_inductions(
             )
             subs = (await db.execute(stmt)).scalars().all()
             for s in subs:
+                points = subscriber_induction_points(rules, s.enrollment_duration)
                 results.append({
                     "id": s.id,
                     "name": s.owner_name,
@@ -1128,8 +1154,8 @@ async def get_inductions(
                     "date": s.joined_date or (s.created_at.strftime("%Y-%m-%d") if s.created_at else "2026-10-01"),
                     "referralSource": f"{sub.owner_name} ({sub.business_name})",
                     "verificationStatus": "Active Member",
-                    "rewardEligibility": "Eligible (1000 Pts)",
-                    "rewardPoints": 1000,
+                    "rewardEligibility": points_label(points),
+                    "rewardPoints": points,
                     "claimStatus": s.benefit_claim_status or "Credited",
                 })
 
@@ -1143,6 +1169,7 @@ async def get_inductions(
             )
             bens = (await db.execute(stmt)).scalars().all()
             for b in bens:
+                points = beneficiary_induction_points(rules, b.occupation)
                 results.append({
                     "id": b.id,
                     "name": b.beneficiary_name,
@@ -1153,8 +1180,8 @@ async def get_inductions(
                     "date": b.joined_date or (b.created_at.strftime("%Y-%m-%d") if b.created_at else "2026-10-01"),
                     "referralSource": f"{sub.owner_name} ({sub.business_name})",
                     "verificationStatus": b.status or "Active",
-                    "rewardEligibility": "Eligible (250 Pts)",
-                    "rewardPoints": 250,
+                    "rewardEligibility": points_label(points),
+                    "rewardPoints": points,
                     "claimStatus": b.benefit_claim_status or "Credited",
                 })
 
