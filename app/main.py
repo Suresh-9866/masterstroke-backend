@@ -5,7 +5,7 @@ except ImportError:
     pass
 
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -15,13 +15,15 @@ from .routers import otp_stub, category, business, admin, transactions, subscrib
 from .routers import password_reset
 from .routers import business_referrals
 from .config import Settings
+from .deps.access import guard
 from pathlib import Path
 import logging
 
 
 settings = Settings()
 
-app = FastAPI(title="WINGS Backend")
+# Every route needs a login unless app/deps/access.py says otherwise.
+app = FastAPI(title="WINGS Backend", dependencies=[Depends(guard)])
 
 # Enable CORS for cross-origin requests from frontend (localhost and Netlify deployed app)
 app.add_middleware(

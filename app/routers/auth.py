@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..database import get_async_session
 from ..services import keycloak_admin
 from ..deps.auth import get_current_user_profile, decode_token
+from ..deps.access import BUILT_IN_ADMIN, STAFF_ROLES, issue_token
 from sqlalchemy import select
 from ..models.user_profile import UserProfile
 from ..models.user_session import UserSession
@@ -115,6 +116,8 @@ async def login(data: LoginIn, db: AsyncSession = Depends(get_async_session)):
             username_str = user.username or user.email or data.username
             full_name_str = user.full_name or username_str
             role_str = user.role or "customer"
+            if (user.status or "active") != "active":
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="This account is no longer active")
 
             # Create UserSession record
             session_rec = UserSession(
@@ -129,7 +132,7 @@ async def login(data: LoginIn, db: AsyncSession = Depends(get_async_session)):
             await db.refresh(session_rec)
 
             return {
-                "access_token": f"access_token_{user.id}",
+                "access_token": issue_token("staff", user.id) if role_str in STAFF_ROLES else f"access_token_{user.id}",
                 "refresh_token": f"refresh_token_{user.id}",
                 "token_type": "bearer",
                 "expires_in": 3600,
@@ -188,7 +191,7 @@ async def login(data: LoginIn, db: AsyncSession = Depends(get_async_session)):
         await db.refresh(session_rec)
 
         return {
-            "access_token": f"dev_access_token_{data.username}",
+            "access_token": issue_token("staff", BUILT_IN_ADMIN),
             "refresh_token": f"dev_refresh_token_{data.username}",
             "token_type": "bearer",
             "expires_in": 3600,

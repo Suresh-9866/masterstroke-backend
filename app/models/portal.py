@@ -47,8 +47,8 @@ class RewardClaim(Base):
     user_name = Column(String, nullable=False)
     amount = Column(Float, nullable=False)
     points = Column(Integer, nullable=True, default=0)
-    payout_method = Column(String, nullable=False)  # "Coins" for subscribers; e.g. "UPI (name@upi)" or "Voucher (Amazon)" for beneficiaries
-    status = Column(String, default="Pending")  # subscribers: "Claimed"; beneficiaries: "Pending", "Approved", "Disbursed", "Rejected"
+    payout_method = Column(String, nullable=False)  # always "Coins"; older beneficiary claims may hold other text
+    status = Column(String, default="Pending")  # "Claimed"; older claims may be "Pending", "Approved", "Disbursed" or "Rejected"
     reviewed_by = Column(String, nullable=True, default="Admin / Accounts")
     verification_notes = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)

@@ -1,12 +1,13 @@
 import re
 
-from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Request, status, BackgroundTasks
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from typing import List, Optional
 
 from ..database import get_async_session
+from ..deps.access import member_record, subscriber_view
 from ..models.subscriber import Subscriber
 from ..services.whatsapp import send_whatsapp_template, send_portal_welcome_whatsapp
 from .portal import hash_password, DEFAULT_PORTAL_PASSWORD
@@ -140,12 +141,17 @@ class SubscriberUpdate(BaseModel):
     logo: Optional[str] = None
     number_of_renewals: Optional[int] = None
 
+# Also served without the trailing slash: a redirect can drop the login header.
+@router.get("", include_in_schema=False)
 @router.get("/")
-async def get_subscribers(db: AsyncSession = Depends(get_async_session)):
+async def get_subscribers(request: Request, db: AsyncSession = Depends(get_async_session)):
+    who = request.state.principal
     stmt = select(Subscriber).order_by(Subscriber.id.desc())
+    if not who.is_staff:
+        stmt = stmt.where(Subscriber.is_deleted == False)  # noqa: E712
     res = await db.execute(stmt)
     subscribers = res.scalars().all()
-    return subscribers
+    return [subscriber_view(who, s) for s in subscribers]
 
 @router.get("/{subscriber_id}")
 async def get_subscriber(subscriber_id: int, db: AsyncSession = Depends(get_async_session)):
@@ -154,8 +160,9 @@ async def get_subscriber(subscriber_id: int, db: AsyncSession = Depends(get_asyn
     subscriber = res.scalars().first()
     if not subscriber:
         raise HTTPException(status_code=404, detail="Subscriber not found")
-    return subscriber
+    return member_record(subscriber)
 
+@router.post("", status_code=status.HTTP_201_CREATED, include_in_schema=False)
 @router.post("/", status_code=status.HTTP_201_CREATED)
 async def create_subscriber(data: SubscriberCreate, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_async_session)):
     check_fields(data.model_dump(), _SUBSCRIBER_RULES)
@@ -214,7 +221,7 @@ async def create_subscriber(data: SubscriberCreate, background_tasks: Background
             login_url
         )
 
-    return subscriber
+    return member_record(subscriber)
 
 
 @router.put("/{subscriber_id}")
@@ -243,7 +250,7 @@ async def update_subscriber(subscriber_id: int, data: SubscriberUpdate, db: Asyn
 
     await db.commit()
     await db.refresh(subscriber)
-    return subscriber
+    return member_record(subscriber)
 
 @router.get("/{subscriber_id}/renewals")
 async def get_subscriber_renewals(subscriber_id: int, db: AsyncSession = Depends(get_async_session)):
@@ -280,7 +287,7 @@ async def renew_subscriber(subscriber_id: int, db: AsyncSession = Depends(get_as
     subscriber.number_of_renewals = summary["completed_renewals"] + 1
     await db.commit()
     await db.refresh(subscriber)
-    return {"subscriber": subscriber, "renewals": renewal_summary(subscriber)}
+    return {"subscriber": member_record(subscriber), "renewals": renewal_summary(subscriber)}
 
 
 @router.delete("/{subscriber_id}")
@@ -294,7 +301,7 @@ async def delete_subscriber(subscriber_id: int, db: AsyncSession = Depends(get_a
     subscriber.is_deleted = True
     await db.commit()
     await db.refresh(subscriber)
-    return {"status": "soft_deleted", "id": subscriber_id, "subscriber": subscriber}
+    return {"status": "soft_deleted", "id": subscriber_id, "subscriber": member_record(subscriber)}
 
 @router.post("/{subscriber_id}/restore")
 async def restore_subscriber(subscriber_id: int, db: AsyncSession = Depends(get_async_session)):
@@ -308,5 +315,5 @@ async def restore_subscriber(subscriber_id: int, db: AsyncSession = Depends(get_
     subscriber.is_deleted = False
     await db.commit()
     await db.refresh(subscriber)
-    return {"status": "restored", "id": subscriber_id, "subscriber": subscriber}
+    return {"status": "restored", "id": subscriber_id, "subscriber": member_record(subscriber)}
 

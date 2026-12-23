@@ -1,17 +1,17 @@
 import json
 import random
-import time
 import hashlib
 import secrets
 from datetime import datetime
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from pydantic import BaseModel
 from sqlalchemy import select, and_, or_, func, desc, false
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import get_async_session
+from ..deps.access import issue_token, subscriber_view
 from ..models.subscriber import Subscriber
 from ..services.renewal_plans import renewal_summary
 from ..services.reward_rules import (
@@ -108,7 +108,6 @@ class RewardClaimCreate(BaseModel):
     user_name: str
     amount: float
     points: Optional[int] = 0
-    payout_method: Optional[str] = None  # beneficiaries only
     verification_notes: Optional[str] = None
 
 class OfferCreate(BaseModel):
@@ -229,9 +228,17 @@ async def _all_claimable_induction_points(db: AsyncSession) -> dict[int, int]:
     return totals
 
 
+def _ten_digit_phone(phone: str) -> str:
+    """Last 10 digits. Anything shorter is refused, because it would match some other member's number."""
+    digits = "".join(filter(str.isdigit, phone))[-10:]
+    if len(digits) < 10:
+        raise HTTPException(status_code=400, detail="Please enter a valid 10-digit mobile number.")
+    return digits
+
+
 @router.post("/auth/request-otp")
 async def request_otp(data: OtpRequest, db: AsyncSession = Depends(get_async_session)):
-    clean_phone = "".join(filter(str.isdigit, data.phone))[-10:]
+    clean_phone = _ten_digit_phone(data.phone)
     user_type = data.user_type.lower()
 
     if user_type == "subscriber":
@@ -302,7 +309,7 @@ async def request_otp(data: OtpRequest, db: AsyncSession = Depends(get_async_ses
 
 @router.post("/auth/verify-otp")
 async def verify_otp(data: OtpVerify, db: AsyncSession = Depends(get_async_session)):
-    clean_phone = "".join(filter(str.isdigit, data.phone))[-10:]
+    clean_phone = _ten_digit_phone(data.phone)
     user_type = data.user_type.lower()
 
     if data.otp != "123456" and len(data.otp) != 6:
@@ -360,7 +367,7 @@ async def verify_otp(data: OtpVerify, db: AsyncSession = Depends(get_async_sessi
             "authenticatedAt": datetime.utcnow().isoformat(),
         }
 
-    token = f"wings_portal_{user_type}_{user.id}_{int(time.time())}"
+    token = issue_token("subscriber" if user_type == "subscriber" else "beneficiary", user.id)
     return {
         "status": "success",
         "token": token,
@@ -535,7 +542,7 @@ async def login_credentials(data: CredentialsLoginRequest, db: AsyncSession = De
             "authenticatedAt": datetime.utcnow().isoformat(),
         }
 
-    token = f"wings_portal_{user_type}_{user.id}_{int(time.time())}"
+    token = issue_token("subscriber" if user_type == "subscriber" else "beneficiary", user.id)
     return {
         "status": "success",
         "token": token,
@@ -662,27 +669,10 @@ async def get_dashboard_summary(
         business_given = given_sum if given_sum > 0 else (ben.total_business_given or 0.0)
 
         # Rewards Points
-        pts_stmt = select(func.sum(RewardRecord.eligible_reward)).where(
-            and_(
-                RewardRecord.user_type == "beneficiary",
-                RewardRecord.user_id == user_id
-            )
-        )
-        pts_res = await db.execute(pts_stmt)
-        pts_sum = pts_res.scalar() or 0.0
-        total_points = int(pts_sum) if pts_sum > 0 else (ben.total_rewards_gained or 0)
-
-        redeemed_stmt = select(func.sum(RewardClaim.points)).where(
-            and_(
-                RewardClaim.user_type == "beneficiary",
-                RewardClaim.user_id == user_id,
-                RewardClaim.status.in_(["Approved", "Disbursed", "Paid"])
-            )
-        )
-        redeemed_res = await db.execute(redeemed_stmt)
-        redeemed_points = int(redeemed_res.scalar() or 0)
-
-        available_points = max(0, total_points - redeemed_points)
+        balance = await _member_balance(db, ben)
+        total_points = int(balance["totalEligible"])
+        redeemed_points = int(balance["totalClaimed"])
+        available_points = int(balance["remainingClaimable"])
 
         # Referrals count
         ref_count_stmt = select(func.count(PortalReferral.id)).where(
@@ -795,10 +785,13 @@ async def create_transaction(
 @router.get("/subscribers/{subscriber_id}/profile-catalog")
 async def get_profile_catalog(
     subscriber_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_async_session)
 ):
+    who = request.state.principal
+    private = who.is_staff or who.owns("subscriber", subscriber_id)
     sub = await db.get(Subscriber, subscriber_id)
-    if not sub:
+    if not sub or (sub.is_deleted and not private):
         raise HTTPException(status_code=404, detail="Subscriber not found")
 
     offers_res = await db.execute(
@@ -818,13 +811,13 @@ async def get_profile_catalog(
     )
 
     return {
-        "subscriber": sub,
+        "subscriber": subscriber_view(who, sub),
         # Plan, allowed renewals and completed renewals (kept apart from the subscription period).
-        "renewals": renewal_summary(sub),
+        "renewals": renewal_summary(sub) if private else None,
         "offers": offers_res.scalars().all(),
         "products": products_res.scalars().all(),
         "successStories": stories_res.scalars().all(),
-        "updateRequests": requests_res.scalars().all(),
+        "updateRequests": requests_res.scalars().all() if private else [],
         "gallery": gallery_res.scalars().all(),
     }
 
@@ -1048,15 +1041,18 @@ async def create_update_request(
 # 5. REWARDS & CLAIMS
 # ============================================================================
 
-async def _subscriber_balance(db: AsyncSession, sub: Subscriber) -> dict:
-    """Points a subscriber earned, was paid, has waiting in pending claims, and can still claim."""
+async def _member_balance(db: AsyncSession, member: Subscriber | Beneficiary) -> dict:
+    """Points a member earned, claimed, has waiting in older pending claims, and can still claim."""
+    user_type = "subscriber" if isinstance(member, Subscriber) else "beneficiary"
     earned = (await db.execute(select(func.coalesce(func.sum(RewardRecord.eligible_reward), 0.0)).where(
-        RewardRecord.user_type == "subscriber", RewardRecord.user_id == sub.id,
+        RewardRecord.user_type == user_type, RewardRecord.user_id == member.id,
     ))).scalar_one()
     by_status = dict((await db.execute(select(RewardClaim.status, func.sum(RewardClaim.amount)).where(
-        RewardClaim.user_type == "subscriber", RewardClaim.user_id == sub.id,
+        RewardClaim.user_type == user_type, RewardClaim.user_id == member.id,
     ).group_by(RewardClaim.status))).all())
-    eligible = float(earned or sub.total_rewards_gained or 0) + await _claimable_induction_points(db, sub)
+    eligible = float(earned or member.total_rewards_gained or 0)
+    if user_type == "subscriber":
+        eligible += await _claimable_induction_points(db, member)
     claimed = sum(by_status.get(s) or 0.0 for s in PAID_CLAIM_STATUSES)
     pending = by_status.get("Pending") or 0.0
     return {
@@ -1095,39 +1091,24 @@ async def get_rewards(
     claims_res = await db.execute(claims_stmt)
     claims = claims_res.scalars().all()
 
+    member = await db.get(Subscriber if user_type == "subscriber" else Beneficiary, user_id)
+    if not member:
+        return {
+            "summary": {"totalEligible": 0.0, "totalClaimed": 0.0, "remainingClaimable": 0.0},
+            "records": records,
+            "claims": claims,
+        }
+
+    rules = await get_rules(db)
+    summary = await _member_balance(db, member)
+    summary["claimMinPoints"] = rules["claim_min_points"]
+    summary["canClaim"] = summary["remainingClaimable"] >= rules["claim_min_points"]
+    result = {"summary": summary, "records": records, "claims": claims}
     if user_type == "subscriber":
-        member = await db.get(Subscriber, user_id)
-        if member:
-            rules = await get_rules(db)
-            summary = await _subscriber_balance(db, member)
-            summary["planPoints"] = _plan_points(rules, member)
-            summary["planName"] = renewal_summary(member)["plan_name"]
-            summary["claimMinPoints"] = rules["claim_min_points"]
-            summary["canClaim"] = summary["remainingClaimable"] >= rules["claim_min_points"]
-            quarter = await quarter_status(db, rules, user_id, india_today())
-            return {"summary": summary, "quarter": quarter, "records": records, "claims": claims}
-
-    # 3. Compute Summary
-    total_eligible = sum(r.eligible_reward for r in records)
-    total_claimed = sum(c.amount for c in claims if c.status in ["Approved", "Disbursed", "Paid"])
-
-    # Fallback to subscriber/beneficiary table values if no records exist yet
-    if total_eligible == 0:
-        ben = await db.get(Beneficiary, user_id) if user_type == "beneficiary" else None
-        if ben and ben.total_rewards_gained:
-            total_eligible = float(ben.total_rewards_gained)
-
-    remaining_claimable = max(0.0, total_eligible - total_claimed)
-
-    return {
-        "summary": {
-            "totalEligible": total_eligible,
-            "totalClaimed": total_claimed,
-            "remainingClaimable": remaining_claimable,
-        },
-        "records": records,
-        "claims": claims,
-    }
+        summary["planPoints"] = _plan_points(rules, member)
+        summary["planName"] = renewal_summary(member)["plan_name"]
+        result["quarter"] = await quarter_status(db, rules, user_id, india_today())
+    return result
 
 
 @router.post("/rewards/claim", status_code=status.HTTP_201_CREATED)
@@ -1137,29 +1118,31 @@ async def submit_reward_claim(
 ):
     user_type = data.user_type.lower()
 
-    user_name = data.user_name
-    payout_method = data.payout_method
+    if user_type not in ("subscriber", "beneficiary"):
+        raise HTTPException(status_code=422, detail="Unknown member type")
+
+    # The row lock stops two claims sent together from both spending the same balance.
+    member = await db.get(Subscriber if user_type == "subscriber" else Beneficiary, data.user_id, with_for_update=True)
+    if not member or member.is_deleted:
+        raise HTTPException(status_code=404, detail=f"{user_type.capitalize()} not found")
+    minimum = (await get_rules(db))["claim_min_points"]
+    available = (await _member_balance(db, member))["remainingClaimable"]
+    if available < minimum:
+        raise HTTPException(
+            status_code=422,
+            detail=f"You can claim once you have {minimum:,} points. You have {available:,.0f} points available now.",
+        )
+    if not data.amount.is_integer() or data.amount <= 0:
+        raise HTTPException(status_code=422, detail="Points to claim must be a whole number greater than 0")
+    if data.amount > available:
+        raise HTTPException(status_code=422, detail=f"You can claim up to {available:,.0f} points")
 
     if user_type == "subscriber":
-        # The row lock stops two claims sent together from both spending the same balance.
-        sub = await db.get(Subscriber, data.user_id, with_for_update=True)
-        if not sub or sub.is_deleted:
-            raise HTTPException(status_code=404, detail="Subscriber not found")
-        minimum = (await get_rules(db))["claim_min_points"]
-        available = (await _subscriber_balance(db, sub))["remainingClaimable"]
-        if available < minimum:
-            raise HTTPException(
-                status_code=422,
-                detail=f"You can claim once you have {minimum:,} points. You have {available:,.0f} points available now.",
-            )
-        if not data.amount.is_integer() or data.amount <= 0:
-            raise HTTPException(status_code=422, detail="Points to claim must be a whole number greater than 0")
-        if data.amount > available:
-            raise HTTPException(status_code=422, detail=f"You can claim up to {available:,.0f} points")
-        user_name = sub.owner_name or sub.business_name or data.user_name
-        payout_method = "Coins"  # rewards are coins: no bank or UPI details are taken
-    elif not payout_method:
-        raise HTTPException(status_code=422, detail="Choose how you want to redeem your points")
+        user_name = member.owner_name or member.business_name or data.user_name
+        phone = member.phone or member.whatsapp_number
+    else:
+        user_name = member.beneficiary_name or data.user_name
+        phone = member.whatsapp_number
 
     # Generate unique claim reference e.g. CLM-2026-891204
     ref_prefix = "CLM" if user_type == "subscriber" else "BEN-CLM"
@@ -1171,22 +1154,21 @@ async def submit_reward_claim(
         user_id=data.user_id,
         user_name=user_name,
         amount=data.amount,
-        points=data.points or int(data.amount),
-        payout_method=payout_method,
-        # Subscriber claims need no approval; admin is only told about them.
-        status="Claimed" if user_type == "subscriber" else "Pending",
-        reviewed_by="" if user_type == "subscriber" else "Admin / Accounts",
-        verification_notes="WINGS Admin notified" if user_type == "subscriber" else "Under Admin Review",
+        points=int(data.amount),
+        payout_method="Coins",  # rewards are points only: no bank, UPI or voucher details are taken
+        status="Claimed",  # no approval step; WINGS Admin calls the member
+        reviewed_by="",
+        verification_notes="WINGS Admin notified",
     )
     db.add(claim)
 
     # Add notification for Admin
-    via = "" if user_type == "subscriber" else f" via {payout_method}"
+    call = f" Call them on {phone}." if phone else " No phone number is saved for them."
     notif = PortalNotification(
         user_type="admin",
         user_id=1,
         title=f"New Reward Claim: {claim_ref}",
-        message=f"{user_name} ({user_type}) claimed {data.amount:,.0f} reward points{via}.",
+        message=f"{user_name} ({user_type}) claimed {data.amount:,.0f} reward points.{call}",
         category="rewards",
     )
     db.add(notif)
@@ -1375,10 +1357,12 @@ async def get_notifications(
 @router.patch("/notifications/{notification_id}/read")
 async def mark_notification_read(
     notification_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_async_session)
 ):
+    who = request.state.principal
     notif = await db.get(PortalNotification, notification_id)
-    if not notif:
+    if not notif or not (who.is_staff or who.owns(notif.user_type, notif.user_id)):
         raise HTTPException(status_code=404, detail="Notification not found")
     notif.is_read = True
     await db.commit()
@@ -1719,8 +1703,8 @@ async def get_subscriber_profile(
         "address": sub.address,
         "total_business_taken": sub.total_business_taken or 0.0,
         "total_business_given": sub.total_business_given or 0.0,
-        "total_rewards_gained": sub.total_rewards_gained or 0,
-        "status": sub.status,
+        "total_rewards_gained": int((await _member_balance(db, sub))["totalEligible"]),
+        "status": "Active",  # deleted subscribers are refused above
         "joined_date": sub.joined_date,
         "email": sub.email,
         "location": sub.location,
