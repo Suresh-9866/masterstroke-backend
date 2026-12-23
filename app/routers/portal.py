@@ -17,6 +17,7 @@ from ..services.renewal_plans import renewal_summary
 from ..services.reward_rules import (
     beneficiary_induction_points, get_rules, induction_claimable, points_label, subscriber_induction_points,
 )
+from ..services.quarter_rewards import india_today, quarter_status
 from ..models.beneficiary import Beneficiary
 from ..models.category import Category
 from ..models.portal import (
@@ -35,6 +36,9 @@ from ..models.portal import (
 )
 
 router = APIRouter(prefix="/portal", tags=["portal"])
+
+# "Claimed": a subscriber's claim, complete as soon as it is made. The others are older or beneficiary claims.
+PAID_CLAIM_STATUSES = ("Claimed", "Approved", "Disbursed", "Paid")
 
 
 # ============================================================================
@@ -104,7 +108,7 @@ class RewardClaimCreate(BaseModel):
     user_name: str
     amount: float
     points: Optional[int] = 0
-    payout_method: str
+    payout_method: Optional[str] = None  # beneficiaries only
     verification_notes: Optional[str] = None
 
 class OfferCreate(BaseModel):
@@ -184,19 +188,45 @@ def _inducted_by_filter(model, sub: Subscriber, match_business_name: bool = Fals
     return or_(*conds) if conds else false()
 
 
+def _plan_points(rules: dict, sub) -> int:
+    """Points a subscriber gets for taking their own plan."""
+    return (subscriber_induction_points(rules, sub.enrollment_duration) or 0) if induction_claimable(rules, sub.created_at) else 0
+
+
 async def _claimable_induction_points(db: AsyncSession, sub: Subscriber) -> int:
-    """Induction points that count towards the claimable balance (none until the admin sets a start date)."""
+    """Points for the subscriber's own plan and the beneficiaries they inducted, as counted towards the balance."""
     rules = await get_rules(db)
-    if not rules["induction_claimable_from"]:
-        return 0
-    subs = (await db.execute(select(Subscriber.enrollment_duration, Subscriber.created_at).where(
-        Subscriber.is_deleted == False, Subscriber.id != sub.id, _inducted_by_filter(Subscriber, sub),
-    ))).all()
     bens = (await db.execute(select(Beneficiary.occupation, Beneficiary.created_at).where(
         Beneficiary.is_deleted == False, _inducted_by_filter(Beneficiary, sub, match_business_name=True),
     ))).all()
-    total = sum(subscriber_induction_points(rules, p) or 0 for p, at in subs if induction_claimable(rules, at))
-    return total + sum(beneficiary_induction_points(rules, o) or 0 for o, at in bens if induction_claimable(rules, at))
+    return _plan_points(rules, sub) + sum(beneficiary_induction_points(rules, o) or 0 for o, at in bens if induction_claimable(rules, at))
+
+
+async def _all_claimable_induction_points(db: AsyncSession) -> dict[int, int]:
+    """_claimable_induction_points for every subscriber, matched in memory to avoid two queries per member."""
+    rules = await get_rules(db)
+    subs = (await db.execute(select(
+        Subscriber.id, Subscriber.business_name, Subscriber.owner_name, Subscriber.phone, Subscriber.whatsapp_number,
+        Subscriber.enrollment_duration, Subscriber.created_at,
+    ).where(Subscriber.is_deleted == False))).all()
+    bens = (await db.execute(select(
+        Beneficiary.subscriber_name, Beneficiary.referrer_name, Beneficiary.referrer_phone,
+        Beneficiary.occupation, Beneficiary.created_at,
+    ).where(Beneficiary.is_deleted == False))).all()
+    inducted = [(b.subscriber_name, b.referrer_name, b.referrer_phone, beneficiary_induction_points(rules, b.occupation) or 0)
+                for b in bens if induction_claimable(rules, b.created_at)]
+    totals = {}
+    for s in subs:
+        business = s.business_name if (s.business_name or "").strip() else None
+        owner = s.owner_name if (s.owner_name or "").strip() else None
+        phones = {p.strip() for p in (s.phone, s.whatsapp_number) if p and p.strip()}
+        total = _plan_points(rules, s) + sum(
+            points for subscriber_name, name, phone, points in inducted
+            if (business and subscriber_name == business) or (owner and name == owner) or phone in phones
+        )
+        if total:
+            totals[s.id] = total
+    return totals
 
 
 @router.post("/auth/request-otp")
@@ -563,13 +593,18 @@ async def get_dashboard_summary(
             select(func.coalesce(func.sum(RewardClaim.amount), 0.0)).where(
                 RewardClaim.user_type == "subscriber",
                 RewardClaim.user_id == user_id,
-                RewardClaim.status.in_(["Approved", "Disbursed", "Paid"]),
+                RewardClaim.status.in_(PAID_CLAIM_STATUSES),
             ).scalar_subquery().label("total_claimed"),
             select(func.count(RewardClaim.id)).where(
                 RewardClaim.user_type == "subscriber",
                 RewardClaim.user_id == user_id,
                 RewardClaim.status == "Pending",
             ).scalar_subquery().label("pending_claims"),
+            select(func.coalesce(func.sum(RewardClaim.amount), 0.0)).where(
+                RewardClaim.user_type == "subscriber",
+                RewardClaim.user_id == user_id,
+                RewardClaim.status == "Pending",
+            ).scalar_subquery().label("pending_points"),
             select(func.count(PortalNotification.id)).where(
                 PortalNotification.user_type == "subscriber",
                 PortalNotification.user_id == user_id,
@@ -591,7 +626,7 @@ async def get_dashboard_summary(
         total_eligible_rewards += await _claimable_induction_points(db, sub)
         total_claimed = totals.total_claimed or 0.0
         pending_claims = totals.pending_claims or 0
-        remaining_claimable = max(0.0, total_eligible_rewards - total_claimed)
+        remaining_claimable = max(0.0, total_eligible_rewards - total_claimed - (totals.pending_points or 0.0))
 
         unread_notifications = totals.unread_notifications or 0
 
@@ -1013,6 +1048,25 @@ async def create_update_request(
 # 5. REWARDS & CLAIMS
 # ============================================================================
 
+async def _subscriber_balance(db: AsyncSession, sub: Subscriber) -> dict:
+    """Points a subscriber earned, was paid, has waiting in pending claims, and can still claim."""
+    earned = (await db.execute(select(func.coalesce(func.sum(RewardRecord.eligible_reward), 0.0)).where(
+        RewardRecord.user_type == "subscriber", RewardRecord.user_id == sub.id,
+    ))).scalar_one()
+    by_status = dict((await db.execute(select(RewardClaim.status, func.sum(RewardClaim.amount)).where(
+        RewardClaim.user_type == "subscriber", RewardClaim.user_id == sub.id,
+    ).group_by(RewardClaim.status))).all())
+    eligible = float(earned or sub.total_rewards_gained or 0) + await _claimable_induction_points(db, sub)
+    claimed = sum(by_status.get(s) or 0.0 for s in PAID_CLAIM_STATUSES)
+    pending = by_status.get("Pending") or 0.0
+    return {
+        "totalEligible": eligible,
+        "totalClaimed": claimed,
+        "pendingPoints": pending,
+        "remainingClaimable": max(0.0, eligible - claimed - pending),
+    }
+
+
 @router.get("/rewards")
 async def get_rewards(
     user_type: str = Query(...),
@@ -1041,25 +1095,27 @@ async def get_rewards(
     claims_res = await db.execute(claims_stmt)
     claims = claims_res.scalars().all()
 
+    if user_type == "subscriber":
+        member = await db.get(Subscriber, user_id)
+        if member:
+            rules = await get_rules(db)
+            summary = await _subscriber_balance(db, member)
+            summary["planPoints"] = _plan_points(rules, member)
+            summary["planName"] = renewal_summary(member)["plan_name"]
+            summary["claimMinPoints"] = rules["claim_min_points"]
+            summary["canClaim"] = summary["remainingClaimable"] >= rules["claim_min_points"]
+            quarter = await quarter_status(db, rules, user_id, india_today())
+            return {"summary": summary, "quarter": quarter, "records": records, "claims": claims}
+
     # 3. Compute Summary
     total_eligible = sum(r.eligible_reward for r in records)
     total_claimed = sum(c.amount for c in claims if c.status in ["Approved", "Disbursed", "Paid"])
 
     # Fallback to subscriber/beneficiary table values if no records exist yet
     if total_eligible == 0:
-        if user_type == "subscriber":
-            sub = await db.get(Subscriber, user_id)
-            if sub and sub.total_rewards_gained:
-                total_eligible = float(sub.total_rewards_gained)
-        else:
-            ben = await db.get(Beneficiary, user_id)
-            if ben and ben.total_rewards_gained:
-                total_eligible = float(ben.total_rewards_gained)
-
-    if user_type == "subscriber":
-        member = await db.get(Subscriber, user_id)
-        if member:
-            total_eligible += await _claimable_induction_points(db, member)
+        ben = await db.get(Beneficiary, user_id) if user_type == "beneficiary" else None
+        if ben and ben.total_rewards_gained:
+            total_eligible = float(ben.total_rewards_gained)
 
     remaining_claimable = max(0.0, total_eligible - total_claimed)
 
@@ -1081,29 +1137,56 @@ async def submit_reward_claim(
 ):
     user_type = data.user_type.lower()
 
-    # Generate unique claim reference e.g. CLM-2026-8912
+    user_name = data.user_name
+    payout_method = data.payout_method
+
+    if user_type == "subscriber":
+        # The row lock stops two claims sent together from both spending the same balance.
+        sub = await db.get(Subscriber, data.user_id, with_for_update=True)
+        if not sub or sub.is_deleted:
+            raise HTTPException(status_code=404, detail="Subscriber not found")
+        minimum = (await get_rules(db))["claim_min_points"]
+        available = (await _subscriber_balance(db, sub))["remainingClaimable"]
+        if available < minimum:
+            raise HTTPException(
+                status_code=422,
+                detail=f"You can claim once you have {minimum:,} points. You have {available:,.0f} points available now.",
+            )
+        if not data.amount.is_integer() or data.amount <= 0:
+            raise HTTPException(status_code=422, detail="Points to claim must be a whole number greater than 0")
+        if data.amount > available:
+            raise HTTPException(status_code=422, detail=f"You can claim up to {available:,.0f} points")
+        user_name = sub.owner_name or sub.business_name or data.user_name
+        payout_method = "Coins"  # rewards are coins: no bank or UPI details are taken
+    elif not payout_method:
+        raise HTTPException(status_code=422, detail="Choose how you want to redeem your points")
+
+    # Generate unique claim reference e.g. CLM-2026-891204
     ref_prefix = "CLM" if user_type == "subscriber" else "BEN-CLM"
-    claim_ref = f"{ref_prefix}-2026-{random.randint(1000, 9999)}"
+    claim_ref = f"{ref_prefix}-{india_today().year}-{random.randint(100000, 999999)}"
 
     claim = RewardClaim(
         claim_reference=claim_ref,
         user_type=user_type,
         user_id=data.user_id,
-        user_name=data.user_name,
+        user_name=user_name,
         amount=data.amount,
         points=data.points or int(data.amount),
-        payout_method=data.payout_method,
-        status="Pending",
-        verification_notes="Under Admin Review",
+        payout_method=payout_method,
+        # Subscriber claims need no approval; admin is only told about them.
+        status="Claimed" if user_type == "subscriber" else "Pending",
+        reviewed_by="" if user_type == "subscriber" else "Admin / Accounts",
+        verification_notes="WINGS Admin notified" if user_type == "subscriber" else "Under Admin Review",
     )
     db.add(claim)
 
     # Add notification for Admin
+    via = "" if user_type == "subscriber" else f" via {payout_method}"
     notif = PortalNotification(
         user_type="admin",
         user_id=1,
         title=f"New Reward Claim: {claim_ref}",
-        message=f"{data.user_name} ({user_type}) submitted a claim for {data.amount:,.0f} reward points via {data.payout_method}.",
+        message=f"{user_name} ({user_type}) claimed {data.amount:,.0f} reward points{via}.",
         category="rewards",
     )
     db.add(notif)
@@ -1143,7 +1226,6 @@ async def get_inductions(
             )
             subs = (await db.execute(stmt)).scalars().all()
             for s in subs:
-                points = subscriber_induction_points(rules, s.enrollment_duration)
                 results.append({
                     "id": s.id,
                     "name": s.owner_name,
@@ -1154,8 +1236,8 @@ async def get_inductions(
                     "date": s.joined_date or (s.created_at.strftime("%Y-%m-%d") if s.created_at else "2026-10-01"),
                     "referralSource": f"{sub.owner_name} ({sub.business_name})",
                     "verificationStatus": "Active Member",
-                    "rewardEligibility": points_label(points),
-                    "rewardPoints": points,
+                    "rewardEligibility": "Plan points go to the new member",
+                    "rewardPoints": 0,
                     "claimStatus": s.benefit_claim_status or "Credited",
                 })
 
@@ -1703,6 +1785,7 @@ async def admin_list_rewards(db: AsyncSession = Depends(get_async_session)):
     return {
         "records": [_row_to_dict(r) for r in records],
         "claims": [_row_to_dict(c) for c in claims],
+        "induction_points": await _all_claimable_induction_points(db),
     }
 
 

@@ -312,14 +312,22 @@ async def update_beneficiary_ads(body: BeneficiaryAdsUpdate, db: AsyncSession = 
 # Reward point values, edited on the admin Rewards page. A blank (null) value means "not decided yet".
 Points = Optional[int]
 
+class QuarterTier(BaseModel):
+    from_amount: float = Field(..., gt=0, le=100_000_000)
+    points_per_100: float = Field(..., ge=0, le=100)
+
 class RewardRulesUpdate(BaseModel):
     subscriber_induction: dict[str, Optional[int]]
+    subscriber_induction_extra_year: Points = Field(None, ge=0, le=1_000_000)
     beneficiary_student_job_seeker: Points = Field(None, ge=0, le=1_000_000)
     beneficiary_other: Points = Field(None, ge=0, le=1_000_000)
     points_per_100: Optional[float] = Field(None, ge=0, le=100)
     bulk_points_per_100: Optional[float] = Field(None, ge=0, le=100)
     bulk_categories: list[str] = []
     induction_claimable_from: Optional[date] = None
+    # Left out by older versions of the admin page: the saved values are then kept.
+    quarter_tiers: Optional[list[QuarterTier]] = Field(None, max_length=10)
+    claim_min_points: Optional[int] = Field(None, ge=1, le=10_000_000)
 
 @router.get("/reward-rules")
 async def get_reward_rules(db: AsyncSession = Depends(get_async_session)):
@@ -332,5 +340,10 @@ async def update_reward_rules(body: RewardRulesUpdate, db: AsyncSession = Depend
             raise HTTPException(status_code=422, detail="Subscriber induction points must be between 0 and 10,00,000")
     rules = body.model_dump(mode="json")
     rules["bulk_categories"] = [c.strip() for c in body.bulk_categories if c.strip()][:50]
+    current = await get_rules(db)
+    for key in ("quarter_tiers", "claim_min_points", "subscriber_induction_extra_year"):
+        if rules[key] is None:
+            rules[key] = current[key]
+    rules["quarter_tiers"].sort(key=lambda t: t["from_amount"])
     await save_rules(db, rules)
     return rules

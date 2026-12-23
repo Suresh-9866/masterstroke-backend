@@ -7,10 +7,12 @@ Each subscription plan sets how many times the subscriber is allowed to renew:
     1-Year Plan   2027-2028                        1
     2-Year Plan   2028-2030                        2
     3-Year Plan   2030-2033                        3
-    5-Year Plan   2033-2038                        5
+    4-Year Plan   2033-2037                        4
+
+New subscribers are offered 1 to 4 years. 5-year plans stay here for existing subscribers.
 
 The plan length (enrollment_duration) and the renewal count are separate things:
-- enrollment_duration decides how far each renewal moves the renewal date (1, 2, 3 or 5 years).
+- enrollment_duration decides how far each renewal moves the renewal date (1, 2, 3, 4 or 5 years).
 - Subscriber.number_of_renewals counts renewals actually completed, and can never
   go past the plan's allowance.
 
@@ -20,9 +22,9 @@ import re
 from typing import Optional
 
 # plan length in years -> number of renewals allowed on that plan
-RENEWAL_LIMITS = {1: 1, 2: 2, 3: 3, 5: 5}
+RENEWAL_LIMITS = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}
 
-PLAN_LABELS = {1: "1-Year Plan", 2: "2-Year Plan", 3: "3-Year Plan", 5: "5-Year Plan"}
+PLAN_LABELS = {1: "1-Year Plan", 2: "2-Year Plan", 3: "3-Year Plan", 4: "4-Year Plan", 5: "5-Year Plan"}
 
 
 def plan_years(enrollment_duration: Optional[str]) -> int:

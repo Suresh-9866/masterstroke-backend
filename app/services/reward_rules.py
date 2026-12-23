@@ -18,19 +18,30 @@ from .renewal_plans import plan_years
 REWARD_RULES_KEY = "reward_rules"
 
 DEFAULT_RULES = {
-    # Subscriber induction: plan length in years -> points for the inducting member.
-    "subscriber_induction": {"1": 2500, "2": 5000, "3": 7500, "4": 10000, "5": None},
+    # A new subscriber's own points: plan length in years -> points. Renewals add none, and the
+    # member who brought them in gets none.
+    "subscriber_induction": {"1": 2500, "2": 5000, "3": 7500, "4": 10000},
+    # Added for every plan year after the 4th: 5 years 12500, 6 years 15000, and so on.
+    "subscriber_induction_extra_year": 2500,
     # Beneficiary induction.
     "beneficiary_student_job_seeker": 25,
     "beneficiary_other": 50,
     # Business given: points for every full ₹100.
     "points_per_100": 2,
+    # Higher rates once the business given in one calendar quarter reaches from_amount (₹).
+    # The rate applies to the whole quarter; see quarter_rewards.py.
+    "quarter_tiers": [
+        {"from_amount": 25000, "points_per_100": 3},
+        {"from_amount": 50000, "points_per_100": 4},
+    ],
+    # A subscriber can claim once the available balance reaches this many points.
+    "claim_min_points": 10000,
     # Bulk businesses do not earn reward points.
     "bulk_points_per_100": 0,
     # A business is bulk when its category or sub-category contains one of these words.
     "bulk_categories": ["construction", "contruction", "builder", "real estate", "jewel", "used car", "new car", "cars", "interior"],
-    # Members inducted on or after this date (YYYY-MM-DD) add to the claimable balance.
-    # None: induction points are shown in reports but cannot be claimed.
+    # Plan and beneficiary induction points add to the claimable balance. None: for every member, old and new.
+    # A date (YYYY-MM-DD) limits this to members added on or after it.
     "induction_claimable_from": None,
 }
 
@@ -58,6 +69,12 @@ def rate_for(rules: dict, category: Optional[str], sub_category: Optional[str] =
     return rules["bulk_points_per_100"] if is_bulk(rules, category, sub_category) else rules["points_per_100"]
 
 
+def tier_rate(rules: dict, quarter_total: float) -> Optional[float]:
+    """Points per ₹100 for a quarter in which this much business was given."""
+    reached = [t for t in rules["quarter_tiers"] if quarter_total >= t["from_amount"]]
+    return max(reached, key=lambda t: t["from_amount"])["points_per_100"] if reached else rules["points_per_100"]
+
+
 def business_points(amount: Optional[float], rate: Optional[float]) -> int:
     if not amount or amount <= 0 or not rate:
         return 0
@@ -65,7 +82,12 @@ def business_points(amount: Optional[float], rate: Optional[float]) -> int:
 
 
 def subscriber_induction_points(rules: dict, enrollment_duration: Optional[str]) -> Optional[int]:
-    return rules["subscriber_induction"].get(str(plan_years(enrollment_duration)))
+    years = plan_years(enrollment_duration)
+    by_plan = rules["subscriber_induction"]
+    if years <= 4:
+        return by_plan.get(str(years))
+    four, extra = by_plan.get("4"), rules["subscriber_induction_extra_year"]
+    return None if four is None or extra is None else four + (years - 4) * extra
 
 
 def beneficiary_induction_points(rules: dict, occupation: Optional[str]) -> Optional[int]:
@@ -77,7 +99,7 @@ def beneficiary_induction_points(rules: dict, occupation: Optional[str]) -> Opti
 def induction_claimable(rules: dict, created_at) -> bool:
     """Uses the day the member was added, not the editable joined date."""
     start = rules["induction_claimable_from"]
-    return bool(start and created_at and created_at.date() >= date.fromisoformat(start))
+    return not start or bool(created_at and created_at.date() >= date.fromisoformat(start))
 
 
 def points_label(points: Optional[int]) -> str:

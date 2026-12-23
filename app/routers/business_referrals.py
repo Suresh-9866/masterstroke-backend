@@ -2,20 +2,21 @@
 import asyncio
 import json
 import math
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import and_, desc, select
+from sqlalchemy import and_, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import get_async_session
 from ..models.business_referral import BusinessReferralGiven
-from ..models.portal import PortalNotification, PortalTransaction, RewardRecord
+from ..models.portal import PortalNotification, PortalTransaction
 from ..models.subscriber import Subscriber
 from ..services.referral_notify import send_business_referral_whatsapp
-from ..services.reward_rules import business_points, get_rules, rate_for
+from ..services.quarter_rewards import apply_quarter_rate, india_today, new_reward_record, quarter_status
+from ..services.reward_rules import business_points, get_rules, is_bulk, rate_for
 
 router = APIRouter(prefix="/portal/business-referrals", tags=["business-referrals"])
 
@@ -39,6 +40,7 @@ def member_card(sub: Subscriber, rules: dict) -> dict:
         "logo": sub.logo,
         # Points per ₹100 for business given to this member; null means the rate is not set yet.
         "points_per_100_inr": rate_for(rules, sub.business_category, sub.business_sub_category),
+        "is_bulk": is_bulk(rules, sub.business_category, sub.business_sub_category),
     }
 
 
@@ -111,6 +113,16 @@ async def get_config(db: AsyncSession = Depends(get_async_session)):
     return {"points_per_100_inr": rules["points_per_100"], "rules": rules}
 
 
+@router.get("/quarter")
+async def get_quarter(
+    subscriber_id: int = Query(...),
+    day: Optional[date] = Query(None),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Business given and the reward rate reached in the calendar quarter containing `day` (default: today)."""
+    return await quarter_status(db, await get_rules(db), subscriber_id, day or india_today())
+
+
 @router.get("/members")
 async def list_members(
     exclude_id: Optional[int] = Query(None),
@@ -146,10 +158,11 @@ async def create_business_referral(data: BusinessReferralCreate, db: AsyncSessio
     if not receiver:
         raise HTTPException(status_code=404, detail="The selected subscriber business was not found")
 
-    tx_date = data.transaction_date or datetime.utcnow().strftime("%Y-%m-%d")
+    # Entries by the same giver are saved one at a time, so each sees the full quarter total.
+    await db.refresh(giver, with_for_update=True)
+
+    tx_date = data.transaction_date or india_today().isoformat()
     rules = await get_rules(db)
-    rate = rate_for(rules, receiver.business_category, receiver.business_sub_category)
-    points = business_points(data.amount, rate)
 
     given_tx = PortalTransaction(
         user_type="subscriber",
@@ -181,21 +194,6 @@ async def create_business_referral(data: BusinessReferralCreate, db: AsyncSessio
     giver.total_business_given = (giver.total_business_given or 0.0) + data.amount
     receiver.total_business_taken = (receiver.total_business_taken or 0.0) + data.amount
 
-    if points > 0:
-        db.add(RewardRecord(
-            user_type="subscriber",
-            user_id=giver.id,
-            event_type="business_given",
-            business_name=receiver.business_name,
-            details=f"Business referral given to {receiver.business_name}: {data.description}"[:250],
-            business_date=tx_date,
-            business_given_amount=data.amount,
-            eligible_reward=float(points),
-            claimed_reward=0.0,
-            remaining_reward=float(points),
-            claim_status="Available",
-        ))
-
     referral = BusinessReferralGiven(
         giver_subscriber_id=giver.id,
         giver_business_name=giver.business_name,
@@ -206,7 +204,7 @@ async def create_business_referral(data: BusinessReferralCreate, db: AsyncSessio
         receiver_category=receiver.business_category,
         amount=data.amount,
         description=data.description,
-        reward_points=points,
+        reward_points=0,
         attachments=json.dumps(data.attachments) if data.attachments else None,
         source=data.source,
         transaction_date=tx_date,
@@ -214,8 +212,31 @@ async def create_business_referral(data: BusinessReferralCreate, db: AsyncSessio
         received_transaction_id=received_tx.id,
     )
     db.add(referral)
+    await db.flush()
+
+    quarter = None
+    extra_points = 0  # added to this quarter's earlier entries when a higher rate is reached
+    if is_bulk(rules, receiver.business_category, receiver.business_sub_category):
+        points = business_points(data.amount, rules["bulk_points_per_100"])
+        if points > 0:
+            referral.reward_points = points
+            db.add(new_reward_record(referral, points))
+    else:
+        points_so_far = select(func.coalesce(func.sum(BusinessReferralGiven.reward_points), 0)).where(
+            BusinessReferralGiven.giver_subscriber_id == giver.id
+        )
+        before = (await db.execute(points_so_far)).scalar_one()
+        quarter = await apply_quarter_rate(db, rules, giver.id, date.fromisoformat(tx_date))
+        await db.flush()
+        points = referral.reward_points
+        extra_points = (await db.execute(points_so_far)).scalar_one() - before - points
 
     amount_text = f"₹{data.amount:,.0f}"
+    extra_text = (
+        f" Your business given in {quarter['label']} reached ₹{quarter['total']:,.0f}, so the {quarter['rate']:g}% rate "
+        f"now applies to the whole quarter and {extra_points:,} more points were added for your earlier entries."
+        if extra_points > 0 else ""
+    )
     db.add_all([
         PortalNotification(
             user_type="subscriber",
@@ -229,7 +250,7 @@ async def create_business_referral(data: BusinessReferralCreate, db: AsyncSessio
             user_id=giver.id,
             title="Reward points earned" if points > 0 else "Business referral recorded",
             message=(
-                f"You earned {points} reward points for {amount_text} business given to {receiver.business_name}."
+                f"You earned {points} reward points for {amount_text} business given to {receiver.business_name}.{extra_text}"
                 if points > 0
                 else f"Your {amount_text} business given to {receiver.business_name} is recorded. No reward points were added."
             ),
@@ -259,6 +280,8 @@ async def create_business_referral(data: BusinessReferralCreate, db: AsyncSessio
         "amount": referral.amount,
         "description": referral.description,
         "reward_points": referral.reward_points,
+        "extra_points": extra_points,
+        "quarter": quarter,
         "attachments": data.attachments,
         "source": referral.source,
         "transaction_date": referral.transaction_date,
@@ -325,7 +348,7 @@ async def get_history(subscriber_id: int = Query(...), db: AsyncSession = Depend
         })
 
     # Inductions reuse the existing Referrals logic so both screens always agree.
-    from .portal import get_inductions
+    from .portal import _plan_points, get_inductions
     try:
         inductions = await get_inductions(user_type="subscriber", user_id=subscriber_id, filter_type="ALL", db=db)
     except HTTPException:
@@ -334,6 +357,7 @@ async def get_history(subscriber_id: int = Query(...), db: AsyncSession = Depend
     given = [i for i in items if i["kind"] == "GIVEN"]
     received = [i for i in items if i["kind"] == "RECEIVED"]
     given_points = sum(i["reward_points"] or 0 for i in given)
+    plan_points = _plan_points(rules, sub)
     induction_points = sum(i["rewardPoints"] or 0 for i in inductions)
 
     return {
@@ -348,7 +372,8 @@ async def get_history(subscriber_id: int = Query(...), db: AsyncSession = Depend
             "beneficiary_inductions": sum(1 for i in inductions if i.get("type") == "Beneficiary"),
             "given_points": given_points,
             "induction_points": induction_points,
-            "total_points": given_points + induction_points,
+            "plan_points": plan_points,
+            "total_points": given_points + induction_points + plan_points,
         },
         "items": items,
         "inductions": inductions,
